@@ -23,6 +23,7 @@ Demo login after seed: phone **08031234567** (`+2348031234567`) · password **Pa
 | `npm run dev` | Start with Node `--watch` |
 | `npm start` | Production start (serves API + built frontend from `../frontend/dist/frontend/browser` when available) |
 | `npm test` | 35 Vitest tests (16 unit + 19 API integration with `mongodb-memory-server`) |
+| `npm run smoke:live` | Live end-to-end smoke test (84 assertions) against a running server + real database: registers a temp account, exercises OTP/login/reset, business setup, Free gating, drafts/finalize, OG/public view, payments/reversal, link lifecycle, quota wall, Pro upgrade, custom logo+stamp uploads, export and account deletion (cleans up after itself) |
 | `npm run seed` | Idempotent demo seed (user, business, sample invoice) |
 | `npm run make-pro -- <phone>` | Support: activate/extend Pro manually (payment-link fallback) |
 | `npm run lookup -- <phone>` | Support: read-only account/business/invoice summary |

@@ -9,6 +9,7 @@
     "start": "node server.js",
     "test": "vitest run",
     "seed": "node scripts/seed.js",
+    "smoke:live": "node scripts/live-smoke.js",
     "make-pro": "node scripts/make-pro.js",
     "lookup": "node scripts/lookup.js"
   },
