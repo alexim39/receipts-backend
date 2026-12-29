@@ -68,7 +68,7 @@ backend/
 
 - **Auth:** register, verify-otp, resend-otp, login, otp/request, otp/login, forgot-password, verify-reset-otp, reset-password, refresh (rotating tokens), logout, me
 - **Users:** PATCH me, password, change-phone request/verify, export, delete account (cascade)
-- **Business:** get/upsert profile, media upload (sharp re-encode, EXIF strip, ≤500KB, Pro-only stamp), delete media
+- **Business:** get/upsert profile, media upload (sharp re-encode, EXIF strip, ≤500KB; **custom logo + custom stamp/signature are both Pro-only** — `403 PRO_FEATURE` with `meta.feature: 'logo' | 'stamp'` on Free), delete media
 - **Invoices:** list, stats, drafts, create/finalize (idempotent), get, update, soft delete/restore, payments (+ reverse), mark-reminded, revoke-link, regenerate-link, email
 - **Public:** pricing, `GET /public/invoices/:slug` (strict allowlist), `POST /public/invoices/:slug/claim-payment`
 - **Payments:** upgrade (Paystack initialize), verify/:reference, dev-upgrade (non-production), webhook (HMAC-SHA512 + dedupe)
@@ -78,6 +78,6 @@ backend/
 - Money is stored as integers in minor units (`*Minor`); the server recomputes totals (line total, fixed discount, exclusive VAT 7.5%, half-up rounding).
 - Finalizing freezes `businessSnapshot` on the invoice (profile/template/currency edits never rewrite issued receipts).
 - Atomic per-business counters (`INV-0001`, `RCT-0001`); invoice→receipt conversion keeps the invoice number + public slug and adds `receiptNumber`; payment reversal reverts to invoice when a balance remains.
-- Free plan: 10 finalized invoices per Africa/Lagos calendar month (`402 PLAN_LIMIT_REACHED` with meta); drafts/conversions don’t count; deleting doesn’t refund quota. Pricing features: Free = share by WhatsApp, email or link; Pro starts with “All free tier features” and includes SMS sharing.
+- Free plan: 10 finalized invoices per Africa/Lagos calendar month (`402 PLAN_LIMIT_REACHED` with meta); drafts/conversions don’t count; deleting doesn’t refund quota. Pricing features: Free = share by WhatsApp, email or link; Pro starts with “All free tier features” and includes SMS sharing plus “Your custom logo, stamp or signature image”. A Pro user can upload, save and use **both** a custom logo and a custom stamp/signature on the same receipt (both frozen in `businessSnapshot` and returned by the public projection); existing uploads survive a downgrade unchanged, but new uploads/PUT URLs are rejected on Free.
 - Public projection never exposes customer phone/email, saved customers/items, payments or internal ids. Revoked/deleted links → `410 LINK_UNAVAILABLE`. `/v/:slug` injects OG/Twitter/`noindex` meta; default OG card is built from `assets/logo.png` with “Powered by Async Solutions”.
 - Security: bcrypt (cost 12), hashed OTPs with attempts/cooldown, Zod validation, uniform error envelope, helmet/cors/compression/mongo-sanitize/rate limits, idempotency via `draftKey`/`clientRequestId`, email HTML escaping.

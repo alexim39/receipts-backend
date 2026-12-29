@@ -260,18 +260,18 @@ describe('Business profile, media & Pro gating', () => {
     expect(Object.keys(bad.body.error.fields).some((key) => key.startsWith('phones'))).toBe(true);
   });
 
-  it('uploads + compresses logos, strips bad images, and blocks custom stamps on free plan', async () => {
+  it('compresses Pro uploads, blocks custom logo & stamp on free plan, and puts both on Pro receipts', async () => {
     const u = await registerAndVerify();
     await setupBusiness(u.token);
 
-    const logo = await api()
+    // Free plan: neither a custom logo nor a custom stamp can be uploaded…
+    const logoFree = await api()
       .post('/api/v1/business/media')
       .set(auth(u.token))
       .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
-    expect(logo.status).toBe(201);
-    expect(logo.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
-    const img = await api().get(logo.body.url);
-    expect(img.status).toBe(200);
+    expect(logoFree.status).toBe(403);
+    expect(logoFree.body.error.code).toBe('PRO_FEATURE');
+    expect(logoFree.body.error.meta.feature).toBe('logo');
 
     const stampFree = await api()
       .post('/api/v1/business/media')
@@ -279,27 +279,71 @@ describe('Business profile, media & Pro gating', () => {
       .send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
     expect(stampFree.status).toBe(403);
     expect(stampFree.body.error.code).toBe('PRO_FEATURE');
+    expect(stampFree.body.error.meta.feature).toBe('stamp');
 
+    // …nor set directly through the profile update
+    const putLogoFree = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ logoUrl: '/uploads/not-allowed.webp' }));
+    expect(putLogoFree.status).toBe(403);
+    expect(putLogoFree.body.error.code).toBe('PRO_FEATURE');
+    expect(putLogoFree.body.error.fields).toBeUndefined();
+
+    // Free invoice snapshot has no custom logo or stamp (renderer falls back to monogram + auto text stamp)
+    const freeInv = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(freeInv.status).toBe(201);
+    expect(freeInv.body.invoice.businessSnapshot.logoUrl).toBeNull();
+    expect(freeInv.body.invoice.businessSnapshot.stampOrSignatureUrl).toBeNull();
+
+    // Upgrade to Pro -> upload custom logo AND custom stamp/signature
+    const upgrade = await api().post('/api/v1/payments/dev-upgrade').set(auth(u.token));
+    expect(upgrade.status).toBe(200);
+    expect(upgrade.body.user.plan).toBe('pro');
+
+    const logoPro = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(logoPro.status).toBe(201);
+    expect(logoPro.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
+    const img = await api().get(logoPro.body.url);
+    expect(img.status).toBe(200);
+
+    const stampPro = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(stampPro.status).toBe(201);
+    expect(stampPro.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
+
+    // Bad image types are rejected even on Pro
     const svg = await api()
       .post('/api/v1/business/media')
       .set(auth(u.token))
       .send({ kind: 'logo', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' });
     expect(svg.status).toBe(422);
 
-    // Pro user can upload a stamp
-    const upgrade = await api().post('/api/v1/payments/dev-upgrade').set(auth(u.token));
-    expect(upgrade.status).toBe(200);
-    expect(upgrade.body.user.plan).toBe('pro');
-    const stampPro = await api()
-      .post('/api/v1/business/media')
+    // Profile saves both URLs for a Pro user
+    const saved = await api()
+      .put('/api/v1/business')
       .set(auth(u.token))
-      .send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
-    expect(stampPro.status).toBe(201);
+      .send(businessPayload({ logoUrl: logoPro.body.url, stampOrSignatureUrl: stampPro.body.url }));
+    expect(saved.status).toBe(200);
+    expect(saved.body.business.logoUrl).toBe(logoPro.body.url);
+    expect(saved.body.business.stampOrSignatureUrl).toBe(stampPro.body.url);
 
-    // Snapshot at finalize includes the uploaded stamp
+    // Finalized Pro invoice freezes BOTH the custom logo and stamp in its snapshot
     const inv = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
     expect(inv.status).toBe(201);
+    expect(inv.body.invoice.businessSnapshot.logoUrl).toBe(logoPro.body.url);
     expect(inv.body.invoice.businessSnapshot.stampOrSignatureUrl).toBe(stampPro.body.url);
+
+    // Public view exposes both so the branded receipt shows the logo + stamp to the customer
+    const pub = await api().get(`/api/v1/public/invoices/${inv.body.invoice.publicSlug}`);
+    expect(pub.status).toBe(200);
+    expect(pub.body.business.logoUrl).toBe(logoPro.body.url);
+    expect(pub.body.business.stampOrSignatureUrl).toBe(stampPro.body.url);
   });
 });
 

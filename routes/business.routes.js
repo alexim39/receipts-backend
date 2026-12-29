@@ -162,13 +162,23 @@ router.put(
     const body = req.body;
     let business = await BusinessProfile.findOne({ userId: req.user._id });
 
-    // Pro gating: adding/changing a custom stamp on the free plan is rejected.
-    const existingStamp = business ? business.stampOrSignatureUrl || null : null;
-    const incomingStamp = body.stampOrSignatureUrl !== undefined ? body.stampOrSignatureUrl : existingStamp;
-    if (req.user.plan !== 'pro' && incomingStamp && incomingStamp !== existingStamp) {
-      throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to add yours.', {
-        meta: { feature: 'stamp' },
-      });
+    // Pro gating: adding/changing a custom logo or stamp/signature on the free plan is rejected.
+    // Existing Pro uploads are preserved unchanged if the account later downgrades.
+    if (req.user.plan !== 'pro') {
+      const existingLogo = business ? business.logoUrl || null : null;
+      const incomingLogo = body.logoUrl !== undefined ? body.logoUrl : existingLogo;
+      if (incomingLogo && incomingLogo !== existingLogo) {
+        throw new AppError(403, 'PRO_FEATURE', 'Custom logo is a Pro feature. Upgrade to add yours.', {
+          meta: { feature: 'logo' },
+        });
+      }
+      const existingStamp = business ? business.stampOrSignatureUrl || null : null;
+      const incomingStamp = body.stampOrSignatureUrl !== undefined ? body.stampOrSignatureUrl : existingStamp;
+      if (incomingStamp && incomingStamp !== existingStamp) {
+        throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to add yours.', {
+          meta: { feature: 'stamp' },
+        });
+      }
     }
 
     const phones = [];
@@ -249,10 +259,12 @@ router.post(
       });
     }
 
-    if (kind === 'stamp' && req.user.plan !== 'pro') {
-      throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to add yours.', {
-        meta: { feature: 'stamp' },
-      });
+    if (req.user.plan !== 'pro') {
+      const message =
+        kind === 'logo'
+          ? 'Custom logo is a Pro feature. Upgrade to add yours.'
+          : 'Custom stamp or signature is a Pro feature. Upgrade to add yours.';
+      throw new AppError(403, 'PRO_FEATURE', message, { meta: { feature: kind } });
     }
 
     const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl).trim());
