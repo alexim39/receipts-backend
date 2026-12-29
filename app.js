@@ -1,0 +1,237 @@
+require('dotenv').config();
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const compression = require('compression');
+const mongoSanitize = require('express-mongo-sanitize');
+const sharp = require('sharp');
+
+const { AppError } = require('./utils/AppError');
+const { asyncHandler } = require('./utils/asyncHandler');
+const { notFound, errorHandler } = require('./middleware/error');
+const { generalLimiter, authLimiter, publicLimiter } = require('./middleware/rateLimit');
+const { requireAuth } = require('./middleware/auth');
+const { clientUrl } = require('./utils/constants');
+const { getPublicState } = require('./services/invoice.service');
+const { buildInvoiceOgMeta, injectOgIntoHtml, escapeHtml } = require('./utils/ogMeta');
+const { processWebhookEvent, verifyWebhookSignature } = require('./services/payment.service');
+
+const authRoutes = require('./routes/auth.routes');
+const usersRoutes = require('./routes/users.routes');
+const businessRoutes = require('./routes/business.routes');
+const invoiceRoutes = require('./routes/invoice.routes');
+const publicRoutes = require('./routes/public.routes');
+const paymentsRoutes = require('./routes/payments.routes');
+
+function uploadsDir() {
+  return path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, 'uploads'));
+}
+
+function corsOrigin() {
+  const allowed = (process.env.CLIENT_URL || 'http://localhost:4200')
+    .split(',')
+    .map((s) => s.trim().replace(/\/$/, ''))
+    .filter(Boolean);
+  return (origin, callback) => {
+    if (!origin) return callback(null, true);
+    const clean = origin.replace(/\/$/, '');
+    if (allowed.includes(clean)) return callback(null, true);
+    if (process.env.NODE_ENV !== 'production' && /^http:\/\/localhost:\d+$/.test(clean)) return callback(null, true);
+    return callback(null, false);
+  };
+}
+
+function frontendDistDir() {
+  const candidates = [
+    process.env.FRONTEND_DIST,
+    path.join(__dirname, '..', 'frontend', 'dist', 'frontend', 'browser'),
+    path.join(__dirname, '..', 'frontend', 'dist', 'frontend'),
+    path.join(__dirname, '..', 'frontend', 'dist', 'browser'),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) return dir;
+  }
+  return null;
+}
+
+async function ensureDefaultOgImage() {
+  const file = path.join(__dirname, 'assets', 'og-default.png');
+  if (fs.existsSync(file)) return file;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const logoFile = path.join(__dirname, 'assets', 'logo.png');
+    const hasLogo = fs.existsSync(logoFile);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#F0FDF7"/>
+          <stop offset="1" stop-color="#D1FAE5"/>
+        </linearGradient>
+      </defs>
+      <rect width="1200" height="630" fill="url(#bg)"/>
+      <rect x="0" y="0" width="1200" height="14" fill="#008751"/>
+      <rect x="0" y="616" width="1200" height="14" fill="#008751"/>
+      <rect x="70" y="300" width="1060" height="250" rx="28" fill="#ffffff" stroke="#A7F3D0" stroke-width="3"/>
+      <text x="600" y="388" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="34" font-weight="bold" fill="#0F172A">Digital invoices &amp; receipts that mirror your paper booklet</text>
+      <text x="600" y="446" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="26" fill="#008751" font-weight="bold">Share on WhatsApp in one tap · receipts.online</text>
+      <text x="600" y="500" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="20" fill="#64748B">Powered by Async Solutions</text>
+      ${hasLogo ? '' : '<text x="600" y="215" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="80" font-weight="bold" fill="#008751">Receipts.online</text>'}
+    </svg>`;
+    const composites = [];
+    if (hasLogo) {
+      const logo = await sharp(logoFile).resize({ width: 640, withoutEnlargement: false }).png().toBuffer();
+      const lm = await sharp(logo).metadata();
+      composites.push({ input: logo, left: Math.round((1200 - lm.width) / 2), top: 124 });
+    }
+    const base = await sharp(Buffer.from(svg)).png().toBuffer();
+    await sharp(base).composite(composites).png().toFile(file);
+    return file;
+  } catch (err) {
+    console.error('[og] could not generate default OG image:', err.message);
+    return null;
+  }
+}
+
+function createApp() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+  app.use(cors({ origin: corsOrigin() }));
+  app.use(compression());
+
+  // Request id + lightweight access log (silent in tests)
+  app.use((req, res, next) => {
+    req.id = req.headers['x-request-id'] || crypto.randomUUID();
+    res.setHeader('x-request-id', req.id);
+    if (process.env.NODE_ENV !== 'test' && process.env.SILENT !== 'true') {
+      const started = Date.now();
+      res.on('finish', () => {
+        if (!req.originalUrl.startsWith('/uploads/')) {
+          console.log(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - started}ms`);
+        }
+      });
+    }
+    next();
+  });
+
+  // Paystack webhook needs the raw body for HMAC verification — register before JSON parser.
+  app.post(
+    '/api/v1/payments/webhook',
+    express.raw({ type: '*/*', limit: '1mb' }),
+    asyncHandler(async (req, res) => {
+      const signature = req.headers['x-paystack-signature'];
+      const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
+      if (!verifyWebhookSignature(raw, signature)) {
+        throw new AppError(401, 'UNAUTHORIZED', 'Invalid webhook signature.');
+      }
+      let event;
+      try {
+        event = JSON.parse(raw.toString('utf8'));
+      } catch (err) {
+        throw new AppError(400, 'BAD_REQUEST', 'Invalid webhook payload.');
+      }
+      await processWebhookEvent(event);
+      res.json({ received: true });
+    })
+  );
+
+  // Media uploads carry a base64 data URL — allow a larger body only on that route.
+  app.use('/api/v1/business/media', express.json({ limit: '3mb' }));
+  app.use(express.json({ limit: '1mb' }));
+  app.use(mongoSanitize({ replaceWith: '_' }));
+
+  // Static uploaded media
+  const uploadDir = uploadsDir();
+  fs.mkdirSync(uploadDir, { recursive: true });
+  app.use('/uploads', express.static(uploadDir, { maxAge: '30d', immutable: true }));
+
+  // Brand assets (logo used by OG fallback card and transactional emails)
+  app.use('/assets', express.static(path.join(__dirname, 'assets'), { maxAge: '7d' }));
+
+  // Default social preview image + robots
+  app.get(
+    '/og-default.png',
+    asyncHandler(async (req, res) => {
+      const file = await ensureDefaultOgImage();
+      if (!file) throw new AppError(404, 'NOT_FOUND', 'Not found.');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.sendFile(file);
+    })
+  );
+  app.get('/robots.txt', (req, res) => {
+    res
+      .type('text/plain')
+      .send('User-agent: *\nAllow: /\nDisallow: /v/\nDisallow: /api/\nDisallow: /dashboard\nDisallow: /invoices\nDisallow: /settings\n');
+  });
+
+  // API v1
+  const api = express.Router();
+  api.get('/health', (req, res) => res.json({ ok: true }));
+  api.use('/auth', authLimiter, authRoutes);
+  api.use('/users', requireAuth, usersRoutes);
+  api.use('/business', requireAuth, businessRoutes);
+  api.use('/invoices', requireAuth, invoiceRoutes);
+  api.use('/public', publicLimiter, publicRoutes);
+  api.use('/payments', paymentsRoutes);
+  api.use((req, res, next) => next(new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.')));
+  app.use('/api/v1', generalLimiter, api);
+
+  // Public invoice links with OG/Twitter meta injection (serves built SPA when present).
+  app.get(
+    '/v/:slug',
+    asyncHandler(async (req, res) => {
+      const slug = String(req.params.slug || '').slice(0, 60);
+      const state = await getPublicState(slug);
+      const distDir = frontendDistDir();
+      const base = clientUrl();
+
+      const renderHtml = (status, meta) => {
+        const indexFile = path.join(distDir, 'index.html');
+        const html = fs.readFileSync(indexFile, 'utf8');
+        res.status(status).type('html').send(injectOgIntoHtml(html, meta));
+      };
+
+      if (state.state === 'ok') {
+        if (distDir) return renderHtml(200, buildInvoiceOgMeta(state.invoice));
+        return res.redirect(302, `${base}/v/${slug}`);
+      }
+
+      const gone = state.state === 'gone';
+      if (distDir) {
+        return renderHtml(gone ? 410 : 404, {
+          title: `${gone ? 'This link is no longer available' : "We couldn't find this invoice"} — Receipts.online`,
+          description: gone
+            ? 'Please contact the business for a new link.'
+            : 'Check the link and try again.',
+          url: `${base}/v/${slug}`,
+          image: `${base}/og-default.png`,
+        });
+      }
+      return res.redirect(302, `${base}/v/${slug}`);
+    })
+  );
+
+  // Production: serve the built Angular app + SPA fallback for non-API routes.
+  const distDir = frontendDistDir();
+  if (distDir) {
+    app.use(express.static(distDir, { index: false, maxAge: '1h' }));
+    app.get(/^\/(?!api\/|uploads\/|v\/|robots\.txt|og-default\.png).*/, (req, res, next) => {
+      if (req.method !== 'GET') return next();
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  // Warm the default OG image (best effort, non-blocking)
+  ensureDefaultOgImage().catch(() => {});
+
+  app.use(notFound);
+  app.use(errorHandler);
+  return app;
+}
+
+module.exports = { createApp, ensureDefaultOgImage, frontendDistDir };

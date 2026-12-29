@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Local environment & secrets
+.env
+.env.local
+
+# Runtime uploads and generated OG image (recreated at boot from assets/logo.png)
+uploads/
+assets/og-default.png
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+.idea

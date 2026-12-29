@@ -1,0 +1,332 @@
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const sharp = require('sharp');
+const { z } = require('zod');
+const BusinessProfile = require('../models/BusinessProfile');
+const { validate } = require('../middleware/validate');
+const { asyncHandler } = require('../utils/asyncHandler');
+const { AppError } = require('../utils/AppError');
+const { normalizePhone } = require('../utils/phone');
+const {
+  CURRENCY_CODES,
+  LAYOUT_STYLES,
+  HEADER_ALIGNMENTS,
+  MAX_MEDIA_BYTES,
+  SAVED_ITEMS_MAX,
+  SAVED_CUSTOMERS_MAX,
+  FOOTER_DEFAULT,
+} = require('../utils/constants');
+
+const router = express.Router();
+
+function uploadsDir() {
+  const dir = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '..', 'uploads'));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function removeLocalUpload(url) {
+  if (typeof url !== 'string' || !url.startsWith('/uploads/')) return;
+  const file = path.basename(url);
+  if (!file || file.includes('..')) return;
+  try {
+    fs.unlinkSync(path.join(uploadsDir(), file));
+  } catch (err) {
+    /* best effort */
+  }
+}
+
+const phoneListItem = z
+  .string()
+  .trim()
+  .min(7, 'Enter a valid phone number like 08031234567')
+  .max(25, 'Enter a valid phone number like 08031234567')
+  .transform((value, ctx) => {
+    const normalized = normalizePhone(value);
+    if (!normalized) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Enter a valid phone number like 08031234567' });
+      return z.NEVER;
+    }
+    return normalized;
+  });
+
+const mediaUrlSchema = z.preprocess(
+  (value) => (value === '' || value === null ? null : value),
+  z
+    .string()
+    .max(2048)
+    .refine((v) => v.startsWith('/uploads/') || /^https?:\/\//i.test(v), 'Please upload the image again.')
+    .nullable()
+    .optional()
+);
+
+const optionalEmail = z.preprocess(
+  (value) => {
+    if (value === undefined || value === null) return '';
+    return String(value).trim().toLowerCase();
+  },
+  z.union([z.literal(''), z.string().email('Enter a valid email address').max(120)]).optional()
+);
+
+const bankSchema = z.object({
+  bankName: z.string().trim().max(100).optional(),
+  accountName: z.string().trim().max(120).optional(),
+  accountNumber: z.string().trim().max(30).optional(),
+});
+
+const templateSchema = z.object({
+  layoutStyle: z.enum(LAYOUT_STYLES).optional(),
+  primaryColor: z.string().regex(/^#[0-9a-fA-F]{6}$/, 'Pick a colour like #008751').optional(),
+  headerAlignment: z.enum(HEADER_ALIGNMENTS).optional(),
+  showBorderGrid: z.boolean().optional(),
+  showWatermark: z.boolean().optional(),
+  bankDetails: bankSchema.optional(),
+  footerNote: z.string().trim().max(300, 'Footer note is too long').optional(),
+});
+
+const businessSchema = z.object({
+  businessName: z.string().trim().min(1, 'Enter your business name').max(160, 'Business name is too long'),
+  tagline: z.string().trim().max(200, 'Tagline is too long').optional().default(''),
+  address: z.string().trim().min(1, 'Enter your business address').max(300, 'Address is too long'),
+  phones: z.array(phoneListItem).max(5, 'Add up to 5 phone numbers').optional().default([]),
+  email: optionalEmail,
+  rcNumber: z.string().trim().max(60).optional().default(''),
+  currencyCode: z.enum(CURRENCY_CODES).optional().default('NGN'),
+  logoUrl: mediaUrlSchema,
+  stampOrSignatureUrl: mediaUrlSchema,
+  templateConfig: templateSchema.optional(),
+  savedItems: z
+    .array(
+      z.object({
+        description: z.string().trim().min(1, 'Describe this item').max(200),
+        defaultUnitPriceMinor: z.number().int('Enter a valid price').min(0, 'Enter a valid price'),
+      })
+    )
+    .max(SAVED_ITEMS_MAX, `You can save up to ${SAVED_ITEMS_MAX} items`)
+    .optional(),
+  savedCustomers: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1, 'Enter the customer name').max(160),
+        phone: z.string().trim().max(30).optional().default(''),
+        email: z.string().trim().max(120).optional().default(''),
+        address: z.string().trim().max(300).optional().default(''),
+      })
+    )
+    .max(SAVED_CUSTOMERS_MAX, `You can save up to ${SAVED_CUSTOMERS_MAX} customers`)
+    .optional(),
+  onboardingCompleted: z.boolean().optional(),
+});
+
+const mediaSchema = z.object({
+  kind: z.enum(['logo', 'stamp']),
+  dataUrl: z.string().min(30, 'Please choose an image').max(900000, 'That image is too large. Please choose one under 500KB.'),
+});
+
+function mergeTemplateConfig(existing, incoming) {
+  const base = existing && typeof existing.toObject === 'function' ? existing.toObject() : existing || {};
+  const t = incoming || {};
+  const baseBank = base.bankDetails || {};
+  const incomingBank = t.bankDetails || {};
+  return {
+    layoutStyle: t.layoutStyle ?? base.layoutStyle ?? 'classic-booklet',
+    primaryColor: t.primaryColor ?? base.primaryColor ?? '#008751',
+    headerAlignment: t.headerAlignment ?? base.headerAlignment ?? 'center',
+    showBorderGrid: t.showBorderGrid ?? base.showBorderGrid ?? true,
+    showWatermark: t.showWatermark ?? base.showWatermark ?? true,
+    bankDetails: {
+      bankName: incomingBank.bankName ?? baseBank.bankName ?? '',
+      accountName: incomingBank.accountName ?? baseBank.accountName ?? '',
+      accountNumber: incomingBank.accountNumber ?? baseBank.accountNumber ?? '',
+    },
+    footerNote: t.footerNote ?? base.footerNote ?? FOOTER_DEFAULT,
+  };
+}
+
+/* GET /api/v1/business */
+router.get(
+  '/',
+  asyncHandler(async (req, res) => {
+    const business = await BusinessProfile.findOne({ userId: req.user._id });
+    res.json({ business: business || null });
+  })
+);
+
+/* PUT /api/v1/business */
+router.put(
+  '/',
+  validate({ body: businessSchema }),
+  asyncHandler(async (req, res) => {
+    const body = req.body;
+    let business = await BusinessProfile.findOne({ userId: req.user._id });
+
+    // Pro gating: adding/changing a custom stamp on the free plan is rejected.
+    const existingStamp = business ? business.stampOrSignatureUrl || null : null;
+    const incomingStamp = body.stampOrSignatureUrl !== undefined ? body.stampOrSignatureUrl : existingStamp;
+    if (req.user.plan !== 'pro' && incomingStamp && incomingStamp !== existingStamp) {
+      throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to add yours.', {
+        meta: { feature: 'stamp' },
+      });
+    }
+
+    const phones = [];
+    for (const p of body.phones || []) {
+      if (!phones.includes(p)) phones.push(p);
+    }
+
+    const savedCustomers = (body.savedCustomers || []).map((c) => ({
+      name: c.name,
+      phone: c.phone ? normalizePhone(c.phone) || c.phone : '',
+      email: (c.email || '').toLowerCase(),
+      address: c.address || '',
+    }));
+
+    const data = {
+      businessName: body.businessName,
+      tagline: body.tagline || '',
+      address: body.address,
+      phones,
+      email: body.email || '',
+      rcNumber: body.rcNumber || '',
+      currencyCode: body.currencyCode || 'NGN',
+      templateConfig: mergeTemplateConfig(business && business.templateConfig, body.templateConfig),
+    };
+    if (body.logoUrl !== undefined) data.logoUrl = body.logoUrl;
+    if (body.stampOrSignatureUrl !== undefined) data.stampOrSignatureUrl = body.stampOrSignatureUrl;
+    if (body.savedItems !== undefined) data.savedItems = body.savedItems;
+    if (body.savedCustomers !== undefined) data.savedCustomers = savedCustomers;
+
+    if (business) {
+      Object.assign(business, data);
+      await business.save();
+    } else {
+      business = await BusinessProfile.create({ userId: req.user._id, ...data });
+    }
+
+    if (body.onboardingCompleted !== undefined) {
+      req.user.onboardingCompleted = !!body.onboardingCompleted;
+      await req.user.save();
+    }
+
+    res.json({ business });
+  })
+);
+
+function detectImageType(buf) {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'png';
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'webp';
+  }
+  return null;
+}
+
+/* POST /api/v1/business/media */
+router.post(
+  '/media',
+  validate({ body: mediaSchema }),
+  asyncHandler(async (req, res) => {
+    const { kind, dataUrl } = req.body;
+
+    const business = await BusinessProfile.findOne({ userId: req.user._id });
+    if (!business) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Save your business details first, then add your logo or stamp.', {
+        fields: { business: 'Save your business details first' },
+      });
+    }
+
+    if (kind === 'stamp' && req.user.plan !== 'pro') {
+      throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to add yours.', {
+        meta: { feature: 'stamp' },
+      });
+    }
+
+    const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl).trim());
+    if (!match) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Please choose a JPEG, PNG or WebP image.', {
+        fields: { dataUrl: 'Please choose a JPEG, PNG or WebP image' },
+      });
+    }
+
+    let buf;
+    try {
+      buf = Buffer.from(match[2].replace(/\s/g, ''), 'base64');
+    } catch (err) {
+      buf = null;
+    }
+    if (!buf || !buf.length) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'That image could not be read. Please try another photo.', {
+        fields: { dataUrl: 'That image could not be read' },
+      });
+    }
+    if (buf.length > MAX_MEDIA_BYTES) {
+      throw new AppError(413, 'PAYLOAD_TOO_LARGE', 'That image is larger than 500KB. Please choose a smaller image.');
+    }
+    if (!detectImageType(buf)) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Only JPEG, PNG or WebP images are allowed.', {
+        fields: { dataUrl: 'Only JPEG, PNG or WebP images are allowed' },
+      });
+    }
+
+    let processed;
+    try {
+      processed = await sharp(buf, { failOn: 'none' })
+        .rotate()
+        .resize({ width: 1200, height: 1200, fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 82 })
+        .toBuffer();
+    } catch (err) {
+      console.error('[media] sharp processing failed:', err.message);
+      throw new AppError(500, 'UPLOAD_FAILED', 'We could not process that image. Please try another photo.');
+    }
+
+    const dir = uploadsDir();
+    const filename = `${crypto.randomUUID()}.webp`;
+    try {
+      fs.writeFileSync(path.join(dir, filename), processed);
+    } catch (err) {
+      console.error('[media] write failed:', err.message);
+      throw new AppError(500, 'UPLOAD_FAILED', 'We could not save that image. Please try again.');
+    }
+
+    const field = kind === 'logo' ? 'logoUrl' : 'stampOrSignatureUrl';
+    const oldUrl = business[field];
+    business[field] = `/uploads/${filename}`;
+    await business.save();
+    if (oldUrl && oldUrl !== business[field]) removeLocalUpload(oldUrl);
+
+    res.status(201).json({ kind, url: business[field], size: processed.length });
+  })
+);
+
+/* DELETE /api/v1/business/media/:kind */
+router.delete(
+  '/media/:kind',
+  validate({ params: z.object({ kind: z.enum(['logo', 'stamp']) }) }),
+  asyncHandler(async (req, res) => {
+    const business = await BusinessProfile.findOne({ userId: req.user._id });
+    if (!business) throw new AppError(404, 'NOT_FOUND', 'We could not find your business profile.');
+    const field = req.params.kind === 'logo' ? 'logoUrl' : 'stampOrSignatureUrl';
+    const oldUrl = business[field];
+    business[field] = null;
+    await business.save();
+    if (oldUrl) removeLocalUpload(oldUrl);
+    res.json({ business });
+  })
+);
+
+module.exports = router;

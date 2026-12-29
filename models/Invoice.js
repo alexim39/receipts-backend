@@ -1,0 +1,182 @@
+const mongoose = require('mongoose');
+const {
+  CURRENCY_CODES,
+  LAYOUT_STYLES,
+  HEADER_ALIGNMENTS,
+  PAYMENT_METHODS,
+  currencySymbol,
+} = require('../utils/constants');
+const { todayWAT } = require('../utils/dates');
+
+const customerSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true, maxlength: 160 },
+    phone: { type: String, trim: true, default: '' },
+    email: { type: String, trim: true, lowercase: true, default: '' },
+    address: { type: String, trim: true, default: '', maxlength: 300 },
+  },
+  { _id: false }
+);
+
+const itemSchema = new mongoose.Schema(
+  {
+    description: { type: String, required: true, trim: true, maxlength: 200 },
+    quantity: { type: Number, required: true, min: 0.01 },
+    unitPriceMinor: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: { validator: Number.isInteger, message: 'Price must be a whole amount.' },
+    },
+    totalMinor: {
+      type: Number,
+      required: true,
+      min: 0,
+      validate: { validator: Number.isInteger, message: 'Total must be a whole amount.' },
+    },
+  },
+  { _id: false }
+);
+
+const paymentSchema = new mongoose.Schema({
+  amountMinor: {
+    type: Number,
+    required: true,
+    min: 0,
+    validate: { validator: Number.isInteger, message: 'Amount must be a whole amount.' },
+  },
+  type: { type: String, enum: ['payment', 'reversal'], default: 'payment' },
+  method: { type: String, enum: PAYMENT_METHODS, default: 'transfer' },
+  reference: { type: String, trim: true, maxlength: 120, default: '' },
+  clientRequestId: { type: String },
+  reversalOf: { type: mongoose.Schema.Types.ObjectId },
+  paidAt: { type: Date, default: Date.now },
+});
+
+const snapshotBankSchema = new mongoose.Schema(
+  {
+    bankName: { type: String, default: '' },
+    accountName: { type: String, default: '' },
+    accountNumber: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
+const snapshotTemplateSchema = new mongoose.Schema(
+  {
+    layoutStyle: { type: String, enum: LAYOUT_STYLES, default: 'classic-booklet' },
+    primaryColor: { type: String, default: '#008751' },
+    headerAlignment: { type: String, enum: HEADER_ALIGNMENTS, default: 'center' },
+    showBorderGrid: { type: Boolean, default: true },
+    showWatermark: { type: Boolean, default: true },
+    bankDetails: { type: snapshotBankSchema, default: () => ({}) },
+    footerNote: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
+const businessSnapshotSchema = new mongoose.Schema(
+  {
+    businessName: { type: String, default: '' },
+    tagline: { type: String, default: '' },
+    address: { type: String, default: '' },
+    phones: { type: [String], default: [] },
+    email: { type: String, default: '' },
+    rcNumber: { type: String, default: '' },
+    currencyCode: { type: String, enum: CURRENCY_CODES, default: 'NGN' },
+    logoUrl: { type: String, default: null },
+    stampOrSignatureUrl: { type: String, default: null },
+    templateConfig: { type: snapshotTemplateSchema, default: () => ({}) },
+    capturedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
+const invoiceSchema = new mongoose.Schema(
+  {
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    businessId: { type: mongoose.Schema.Types.ObjectId, ref: 'BusinessProfile', default: null },
+
+    // Draft & idempotency
+    isDraft: { type: Boolean, default: false },
+    draftKey: { type: String },
+    draftData: { type: mongoose.Schema.Types.Mixed },
+    clientRequestId: { type: String },
+    finalizedAt: { type: Date },
+
+    documentType: { type: String, enum: ['INVOICE', 'RECEIPT'], default: 'INVOICE' },
+    invoiceNumber: { type: String },
+    receiptNumber: { type: String },
+    publicSlug: { type: String },
+    shareRevoked: { type: Boolean, default: false },
+
+    customer: { type: customerSchema, default: () => ({ name: '' }) },
+    issueDate: { type: String, default: () => todayWAT() },
+    dueDate: { type: String, default: null },
+
+    items: { type: [itemSchema], default: [] },
+    subTotalMinor: { type: Number, default: 0 },
+    discountMinor: { type: Number, default: 0 },
+    vatRate: { type: Number, default: 0 },
+    vatAmountMinor: { type: Number, default: 0 },
+    grandTotalMinor: { type: Number, default: 0 },
+    amountPaidMinor: { type: Number, default: 0 },
+    balanceDueMinor: { type: Number, default: 0 },
+    status: { type: String, enum: ['UNPAID', 'PARTIAL', 'PAID'], default: 'UNPAID' },
+
+    payments: { type: [paymentSchema], default: [] },
+    paymentClaimedAt: { type: Date, default: null },
+    lastReminderSentAt: { type: Date, default: null },
+
+    businessSnapshot: { type: businessSnapshotSchema, default: null },
+    notes: { type: String, trim: true, default: '', maxlength: 500 },
+
+    isDeleted: { type: Boolean, default: false },
+    deletedAt: { type: Date, default: null },
+  },
+  { timestamps: true }
+);
+
+// Partial unique indexes (only apply when the field is actually a string)
+invoiceSchema.index(
+  { businessId: 1, invoiceNumber: 1 },
+  { unique: true, partialFilterExpression: { invoiceNumber: { $type: 'string' } } }
+);
+invoiceSchema.index(
+  { userId: 1, draftKey: 1 },
+  { unique: true, partialFilterExpression: { draftKey: { $type: 'string' } } }
+);
+invoiceSchema.index(
+  { userId: 1, clientRequestId: 1 },
+  { unique: true, partialFilterExpression: { clientRequestId: { $type: 'string' } } }
+);
+invoiceSchema.index(
+  { publicSlug: 1 },
+  { unique: true, partialFilterExpression: { publicSlug: { $type: 'string' } } }
+);
+invoiceSchema.index({ userId: 1, isDeleted: 1, finalizedAt: -1 });
+invoiceSchema.index({ userId: 1, status: 1 });
+invoiceSchema.index({ userId: 1, dueDate: 1 });
+invoiceSchema.index({ userId: 1, isDraft: 1, finalizedAt: 1 });
+
+invoiceSchema.set('toJSON', {
+  transform: (doc, ret) => {
+    ret.id = String(ret._id);
+    delete ret._id;
+    delete ret.__v;
+    const code = (ret.businessSnapshot && ret.businessSnapshot.currencyCode) || 'NGN';
+    ret.currencyCode = code;
+    ret.currencySymbol = currencySymbol(code);
+    ret.dueDate = ret.dueDate || null;
+    ret.receiptNumber = ret.receiptNumber || null;
+    ret.isOverdue =
+      !ret.isDraft &&
+      !!ret.dueDate &&
+      (ret.status === 'UNPAID' || ret.status === 'PARTIAL') &&
+      ret.dueDate < todayWAT();
+    ret.paymentClaimed = !!ret.paymentClaimedAt;
+    return ret;
+  },
+});
+
+module.exports = mongoose.model('Invoice', invoiceSchema);

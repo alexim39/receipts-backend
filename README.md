@@ -1,0 +1,83 @@
+# Receipts.online — Backend API
+
+Node.js + Express + MongoDB (Mongoose) REST API for **Receipts.online**, the digital invoice & receipt mirroring app for Nigerian SMEs. It also serves the built Angular frontend (when present), injects WhatsApp/social preview meta tags for `/v/:slug` public links, and handles Paystack upgrades.
+
+> Full product specification & API contract: see the project spec (`receipt-markdown.md` in the main workspace). Frontend repo: `receipts-frontend`.
+> Receipts.online is powered by **Async Solutions**.
+
+## Quick start
+
+```bash
+npm install
+cp .env.example .env      # set MONGO_URI, JWT_SECRET, JWT_REFRESH_SECRET, CLIENT_URL
+npm run seed              # demo user + business + sample invoice
+npm run dev               # http://localhost:5000
+```
+
+Demo login after seed: phone **08031234567** (`+2348031234567`) · password **Password123!**
+
+## Scripts
+
+| Script | Purpose |
+|---|---|
+| `npm run dev` | Start with Node `--watch` |
+| `npm start` | Production start (serves API + built frontend from `../frontend/dist/frontend/browser` when available) |
+| `npm test` | 35 Vitest tests (16 unit + 19 API integration with `mongodb-memory-server`) |
+| `npm run seed` | Idempotent demo seed (user, business, sample invoice) |
+| `npm run make-pro -- <phone>` | Support: activate/extend Pro manually (payment-link fallback) |
+| `npm run lookup -- <phone>` | Support: read-only account/business/invoice summary |
+
+> Test note: the first `npm test` downloads a MongoDB binary (~600MB). On slow/offline connections set `MONGOMS_SYSTEM_BINARY` to an existing `mongod` binary (e.g. `$env:MONGOMS_SYSTEM_BINARY='C:\path\mongod.exe'; npm test`).
+
+## Environment (`backend/.env`)
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `PORT` | no (5000) | API/SPA port |
+| `NODE_ENV` | no | `production` disables `devOtp`, dev-upgrade and console email sharing |
+| `CLIENT_URL` | yes | Public app URL (CORS, share links, OG/`/v/` URLs, Paystack callback, email logo) |
+| `MONGO_URI` | yes | MongoDB Atlas or local connection string |
+| `JWT_SECRET`, `JWT_REFRESH_SECRET` | yes (prod) | Access token (15m) and refresh token (30d) signing keys |
+| `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL_DAYS` | no | Token lifetimes |
+| `PRO_PRICE_NGN` | no (2500) | Pro monthly price in Naira |
+| `PAYSTACK_SECRET_KEY` | optional | Paystack initialize/verify/webhook; blank → friendly 503 + WhatsApp support guidance |
+| `SUPPORT_WHATSAPP` | optional | WhatsApp support number (digits, e.g. `2348012345678`) |
+| `TERMII_API_KEY`, `TERMII_SENDER_ID` | optional | SMS OTP delivery; blank → console fallback + `devOtp` in non-production |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | optional | Email sharing via Nodemailer; blank → console fallback in dev, `503 EMAIL_NOT_CONFIGURED` in production |
+| `UPLOAD_DIR` | no (`backend/uploads`) | Local media folder (served at `/uploads`) |
+| `FRONTEND_DIST` | no (auto-detect) | Override built SPA location |
+
+## Structure
+
+```text
+backend/
+├── app.js            # Express app: /api/v1, webhook raw body, /v/:slug OG meta, /uploads, /assets, robots.txt, SPA fallback
+├── server.js         # DB connect, daily cron (08:00 WAT), listen, graceful shutdown
+├── config/db.js
+├── models/           # User, BusinessProfile, Invoice, Counter, RefreshToken, WebhookEvent
+├── middleware/       # auth, planLimit, validate (Zod), rateLimit, error
+├── routes/           # auth, users, business, invoice, public, payments
+├── services/         # invoice, plan, payment (Paystack), share (messages + email template)
+├── utils/            # money (integer minor units), words, phone, dates (WAT), counter, otp, sms (Termii), emailService, ogMeta, tokens, reminderJob
+├── scripts/          # seed, make-pro, lookup
+├── assets/           # logo.jpg / logo.png / logo-icon.png (brand; og-default.png generated at boot)
+└── tests/            # utils.test.js (unit) + api.test.js (integration)
+```
+
+## Key API groups (`/api/v1`)
+
+- **Auth:** register, verify-otp, resend-otp, login, otp/request, otp/login, forgot-password, verify-reset-otp, reset-password, refresh (rotating tokens), logout, me
+- **Users:** PATCH me, password, change-phone request/verify, export, delete account (cascade)
+- **Business:** get/upsert profile, media upload (sharp re-encode, EXIF strip, ≤500KB, Pro-only stamp), delete media
+- **Invoices:** list, stats, drafts, create/finalize (idempotent), get, update, soft delete/restore, payments (+ reverse), mark-reminded, revoke-link, regenerate-link, email
+- **Public:** pricing, `GET /public/invoices/:slug` (strict allowlist), `POST /public/invoices/:slug/claim-payment`
+- **Payments:** upgrade (Paystack initialize), verify/:reference, dev-upgrade (non-production), webhook (HMAC-SHA512 + dedupe)
+
+## Locked behaviours
+
+- Money is stored as integers in minor units (`*Minor`); the server recomputes totals (line total, fixed discount, exclusive VAT 7.5%, half-up rounding).
+- Finalizing freezes `businessSnapshot` on the invoice (profile/template/currency edits never rewrite issued receipts).
+- Atomic per-business counters (`INV-0001`, `RCT-0001`); invoice→receipt conversion keeps the invoice number + public slug and adds `receiptNumber`; payment reversal reverts to invoice when a balance remains.
+- Free plan: 10 finalized invoices per Africa/Lagos calendar month (`402 PLAN_LIMIT_REACHED` with meta); drafts/conversions don’t count; deleting doesn’t refund quota. Pricing features: Free = share by WhatsApp, email or link; Pro starts with “All free tier features” and includes SMS sharing.
+- Public projection never exposes customer phone/email, saved customers/items, payments or internal ids. Revoked/deleted links → `410 LINK_UNAVAILABLE`. `/v/:slug` injects OG/Twitter/`noindex` meta; default OG card is built from `assets/logo.png` with “Powered by Async Solutions”.
+- Security: bcrypt (cost 12), hashed OTPs with attempts/cooldown, Zod validation, uniform error envelope, helmet/cors/compression/mongo-sanitize/rate limits, idempotency via `draftKey`/`clientRequestId`, email HTML escaping.
