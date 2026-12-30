@@ -10,6 +10,7 @@
     "test": "vitest run",
     "seed": "node scripts/seed.js",
     "smoke:live": "node scripts/live-smoke.js",
+    "backfill:signatures": "node scripts/backfill-signatures.js",
     "make-pro": "node scripts/make-pro.js",
     "lookup": "node scripts/lookup.js"
   },

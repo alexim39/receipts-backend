@@ -75,6 +75,33 @@ const snapshotTemplateSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const signatureSnapshotSchema = new mongoose.Schema(
+  {
+    enabled: { type: Boolean, default: true },
+    displayName: { type: String, default: '' },
+    title: { type: String, default: '' },
+    email: { type: String, default: '' },
+    phone: { type: String, default: '' },
+    style: { type: String, enum: ['classic', 'casual', 'minimal'], default: 'classic' },
+    imagePlacement: { type: String, enum: ['above', 'instead'], default: 'above' },
+    signedAt: { type: Date, default: null },
+    ref: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
+const customerSignatureSchema = new mongoose.Schema(
+  {
+    displayName: { type: String, required: true, trim: true, maxlength: 120 },
+    email: { type: String, trim: true, lowercase: true, default: '', maxlength: 120 },
+    phone: { type: String, trim: true, default: '', maxlength: 30 },
+    style: { type: String, enum: ['classic', 'casual', 'minimal'], default: 'classic' },
+    signedAt: { type: Date, default: Date.now },
+    ref: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
 const businessSnapshotSchema = new mongoose.Schema(
   {
     businessName: { type: String, default: '' },
@@ -87,6 +114,7 @@ const businessSnapshotSchema = new mongoose.Schema(
     logoUrl: { type: String, default: null },
     stampOrSignatureUrl: { type: String, default: null },
     templateConfig: { type: snapshotTemplateSchema, default: () => ({}) },
+    signature: { type: signatureSnapshotSchema, default: null },
     capturedAt: { type: Date, default: Date.now },
   },
   { _id: false }
@@ -129,6 +157,8 @@ const invoiceSchema = new mongoose.Schema(
     lastReminderSentAt: { type: Date, default: null },
 
     businessSnapshot: { type: businessSnapshotSchema, default: null },
+    /** Optional customer signature (only when the customer chooses “Save to this receipt”). */
+    customerSignature: { type: customerSignatureSchema, default: null },
     notes: { type: String, trim: true, default: '', maxlength: 500 },
 
     isDeleted: { type: Boolean, default: false },

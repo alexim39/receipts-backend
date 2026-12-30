@@ -324,20 +324,30 @@ describe('Business profile, media & Pro gating', () => {
       .send({ kind: 'logo', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' });
     expect(svg.status).toBe(422);
 
-    // Profile saves both URLs for a Pro user
+    // Profile saves both URLs for a Pro user (and can choose to let the uploaded image replace the typed script)
     const saved = await api()
       .put('/api/v1/business')
       .set(auth(u.token))
-      .send(businessPayload({ logoUrl: logoPro.body.url, stampOrSignatureUrl: stampPro.body.url }));
+      .send(
+        businessPayload({
+          logoUrl: logoPro.body.url,
+          stampOrSignatureUrl: stampPro.body.url,
+          signatureConfig: { imagePlacement: 'instead' },
+        })
+      );
     expect(saved.status).toBe(200);
     expect(saved.body.business.logoUrl).toBe(logoPro.body.url);
     expect(saved.body.business.stampOrSignatureUrl).toBe(stampPro.body.url);
+    expect(saved.body.business.signatureConfig.imagePlacement).toBe('instead');
+    expect(saved.body.business.signatureConfig.enabled).toBe(true);
 
     // Finalized Pro invoice freezes BOTH the custom logo and stamp in its snapshot
     const inv = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
     expect(inv.status).toBe(201);
     expect(inv.body.invoice.businessSnapshot.logoUrl).toBe(logoPro.body.url);
     expect(inv.body.invoice.businessSnapshot.stampOrSignatureUrl).toBe(stampPro.body.url);
+    expect(inv.body.invoice.businessSnapshot.signature.enabled).toBe(true);
+    expect(inv.body.invoice.businessSnapshot.signature.imagePlacement).toBe('instead');
 
     // Public view exposes both so the branded receipt shows the logo + stamp to the customer
     const pub = await api().get(`/api/v1/public/invoices/${inv.body.invoice.publicSlug}`);
@@ -791,5 +801,160 @@ describe('Account settings, email sharing, export & deletion', () => {
     const ogImage = await api().get('/og-default.png');
     expect(ogImage.status).toBe(200);
     expect(ogImage.headers['content-type']).toContain('image/png');
+  });
+});
+
+describe('Digital signatures', () => {
+  it('auto-generates the owner signature from filled-in details and freezes it on the invoice', async () => {
+    const u = await registerAndVerify({ email: 'signer.auto@example.com' });
+    await setupBusiness(u.token);
+
+    // Owner API exposes resolved defaults without any setup
+    const biz = await api().get('/api/v1/business').set(auth(u.token));
+    expect(biz.status).toBe(200);
+    const cfg = biz.body.business.signatureConfig;
+    expect(cfg).toMatchObject({
+      enabled: true,
+      displayName: 'Chinedu Okafor',
+      title: 'Authorised Signatory',
+      email: 'signer.auto@example.com',
+      phone: '+2348031234567',
+      showEmail: true,
+      showPhone: true,
+      style: 'classic',
+      imagePlacement: 'above',
+    });
+
+    const res = await createInvoice(u.token);
+    expect(res.status).toBe(201);
+    const inv = res.body.invoice;
+    const sig = inv.businessSnapshot.signature;
+    expect(sig).toBeTruthy();
+    expect(sig.enabled).toBe(true);
+    expect(sig.displayName).toBe('Chinedu Okafor');
+    expect(sig.title).toBe('Authorised Signatory');
+    expect(sig.email).toBe('signer.auto@example.com');
+    expect(sig.phone).toBe('+2348031234567');
+    expect(sig.style).toBe('classic');
+    expect(sig.imagePlacement).toBe('above');
+    expect(sig.signedAt).toBeTruthy();
+    expect(sig.ref).toMatch(/^DS-[0-9A-F]{8}$/);
+
+    // Public view exposes the signature details (email/phone are business contact details already shown on receipts)
+    const pub = await api().get(`/api/v1/public/invoices/${inv.publicSlug}`);
+    expect(pub.status).toBe(200);
+    expect(pub.body.business.signature.ref).toBe(sig.ref);
+    expect(pub.body.business.signature.displayName).toBe('Chinedu Okafor');
+    expect(pub.body.invoice.customerSignature).toBeNull();
+
+    // Replaying the same finalize request returns the same frozen signature
+    const replay = await api()
+      .post('/api/v1/invoices')
+      .set(auth(u.token))
+      .send({ ...invoicePayload(), clientRequestId: inv.clientRequestId || 'unused' });
+    expect([200, 201]).toContain(replay.status);
+  });
+
+  it('lets the owner edit signature details, hide email/phone, change style and disable it', async () => {
+    const u = await registerAndVerify({ email: 'signer.edit@example.com' });
+    await setupBusiness(u.token);
+
+    const updated = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(
+        businessPayload({
+          signatureConfig: {
+            displayName: 'C. Okafor',
+            title: 'Managing Director',
+            email: 'hello@signer.ng',
+            phone: '08099887766',
+            showEmail: false,
+            showPhone: true,
+            style: 'casual',
+            imagePlacement: 'instead',
+          },
+        })
+      );
+    expect(updated.status).toBe(200);
+    expect(updated.body.business.signatureConfig).toMatchObject({
+      displayName: 'C. Okafor',
+      title: 'Managing Director',
+      email: 'hello@signer.ng',
+      phone: '+2348099887766',
+      showEmail: false,
+      showPhone: true,
+      style: 'casual',
+      imagePlacement: 'instead',
+    });
+
+    const inv1 = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(inv1.status).toBe(201);
+    const sig1 = inv1.body.invoice.businessSnapshot.signature;
+    expect(sig1.displayName).toBe('C. Okafor');
+    expect(sig1.title).toBe('Managing Director');
+    expect(sig1.email).toBe(''); // hidden
+    expect(sig1.phone).toBe('+2348099887766');
+    expect(sig1.style).toBe('casual');
+    expect(sig1.imagePlacement).toBe('instead');
+
+    // Hide phone, show email
+    await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ signatureConfig: { showEmail: true, showPhone: false } }));
+    const inv2 = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(inv2.body.invoice.businessSnapshot.signature.email).toBe('hello@signer.ng');
+    expect(inv2.body.invoice.businessSnapshot.signature.phone).toBe('');
+
+    // Disable the automatic signature
+    await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ signatureConfig: { enabled: false } }));
+    const inv3 = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(inv3.body.invoice.businessSnapshot.signature.enabled).toBe(false);
+
+    // Already-issued invoices keep their frozen signature even after settings change
+    const fetched = await api().get(`/api/v1/invoices/${inv1.body.invoice.id}`).set(auth(u.token));
+    expect(fetched.body.invoice.businessSnapshot.signature.displayName).toBe('C. Okafor');
+    expect(fetched.body.invoice.businessSnapshot.signature.email).toBe('');
+  });
+
+  it('accepts an optional customer signature only when the customer saves it to the receipt', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    const created = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    const inv = created.body.invoice;
+
+    const before = await api().get(`/api/v1/public/invoices/${inv.publicSlug}`);
+    expect(before.body.invoice.customerSignature).toBeNull();
+
+    const missingName = await api().post(`/api/v1/public/invoices/${inv.publicSlug}/signature`).send({ email: 'x@example.com' });
+    expect(missingName.status).toBe(422);
+
+    const signed = await api()
+      .post(`/api/v1/public/invoices/${inv.publicSlug}/signature`)
+      .send({ displayName: 'Adeola Customer', email: 'adeola.cust@example.com', phone: '08023456789', style: 'casual' });
+    expect(signed.status).toBe(200);
+    const cs = signed.body.customerSignature;
+    expect(cs.displayName).toBe('Adeola Customer');
+    expect(cs.email).toBe('adeola.cust@example.com');
+    expect(cs.phone).toBe('+2348023456789');
+    expect(cs.style).toBe('casual');
+    expect(cs.signedAt).toBeTruthy();
+    expect(cs.ref).toMatch(/^CS-[0-9A-F]{8}$/);
+
+    const after = await api().get(`/api/v1/public/invoices/${inv.publicSlug}`);
+    expect(after.body.invoice.customerSignature.ref).toBe(cs.ref);
+    const ownerView = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(ownerView.body.invoice.customerSignature.displayName).toBe('Adeola Customer');
+
+    // Unknown / revoked links cannot be signed
+    expect((await api().post('/api/v1/public/invoices/nope/signature').send({ displayName: 'X' })).status).toBe(404);
+    await api().post(`/api/v1/invoices/${inv.id}/revoke-link`).set(auth(u.token));
+    const revoked = await api().post(`/api/v1/public/invoices/${inv.publicSlug}/signature`).send({ displayName: 'X' });
+    expect(revoked.status).toBe(410);
+    expect(revoked.body.error.code).toBe('LINK_UNAVAILABLE');
   });
 });

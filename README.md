@@ -23,7 +23,8 @@ Demo login after seed: phone **08031234567** (`+2348031234567`) · password **Pa
 | `npm run dev` | Start with Node `--watch` |
 | `npm start` | Production start (serves API + built frontend from `../frontend/dist/frontend/browser` when available) |
 | `npm test` | 35 Vitest tests (16 unit + 19 API integration with `mongodb-memory-server`) |
-| `npm run smoke:live` | Live end-to-end smoke test (84 assertions) against a running server + real database: registers a temp account, exercises OTP/login/reset, business setup, Free gating, drafts/finalize, OG/public view, payments/reversal, link lifecycle, quota wall, Pro upgrade, custom logo+stamp uploads, export and account deletion (cleans up after itself) |
+| `npm run smoke:live` | Live end-to-end smoke test (96 assertions) against a running server + real database: registers a temp account, exercises OTP/login/reset, business setup, automatic digital signature defaults, Free gating, drafts/finalize, OG/public view, optional customer signature, payments/reversal, link lifecycle, quota wall, Pro upgrade, custom logo+stamp uploads, edited signature settings, export and account deletion (cleans up after itself) |
+| `npm run backfill:signatures` | One-off/idempotent backfill that freezes `businessSnapshot.signature` onto invoices created before the digital-signature feature (safe to re-run) |
 | `npm run seed` | Idempotent demo seed (user, business, sample invoice) |
 | `npm run make-pro -- <phone>` | Support: activate/extend Pro manually (payment-link fallback) |
 | `npm run lookup -- <phone>` | Support: read-only account/business/invoice summary |
@@ -69,9 +70,9 @@ backend/
 
 - **Auth:** register, verify-otp, resend-otp, login, otp/request, otp/login, forgot-password, verify-reset-otp, reset-password, refresh (rotating tokens), logout, me
 - **Users:** PATCH me, password, change-phone request/verify, export, delete account (cascade)
-- **Business:** get/upsert profile, media upload (sharp re-encode, EXIF strip, ≤500KB; **custom logo + custom stamp/signature are both Pro-only** — `403 PRO_FEATURE` with `meta.feature: 'logo' | 'stamp'` on Free), delete media
-- **Invoices:** list, stats, drafts, create/finalize (idempotent), get, update, soft delete/restore, payments (+ reverse), mark-reminded, revoke-link, regenerate-link, email
-- **Public:** pricing, `GET /public/invoices/:slug` (strict allowlist), `POST /public/invoices/:slug/claim-payment`
+- **Business:** get/upsert profile (includes resolved `signatureConfig` digital-signature settings), media upload (sharp re-encode, EXIF strip, ≤500KB; **custom logo + custom stamp/signature are both Pro-only** — `403 PRO_FEATURE` with `meta.feature: 'logo' | 'stamp'` on Free), delete media
+- **Invoices:** list, stats, drafts, create/finalize (idempotent; freezes the automatic digital signature into `businessSnapshot.signature` with `DS-XXXXXXXX` ref), get, update, soft delete/restore, payments (+ reverse), mark-reminded, revoke-link, regenerate-link, email
+- **Public:** pricing, `GET /public/invoices/:slug` (strict allowlist incl. owner `business.signature` + optional `invoice.customerSignature`), `POST /public/invoices/:slug/claim-payment`, `POST /public/invoices/:slug/signature` (optional customer signature saved to the receipt, `CS-XXXXXXXX` ref)
 - **Payments:** upgrade (Paystack initialize), verify/:reference, dev-upgrade (non-production), webhook (HMAC-SHA512 + dedupe)
 
 ## Locked behaviours
@@ -81,4 +82,5 @@ backend/
 - Atomic per-business counters (`INV-0001`, `RCT-0001`); invoice→receipt conversion keeps the invoice number + public slug and adds `receiptNumber`; payment reversal reverts to invoice when a balance remains.
 - Free plan: 10 finalized invoices per Africa/Lagos calendar month (`402 PLAN_LIMIT_REACHED` with meta); drafts/conversions don’t count; deleting doesn’t refund quota. Pricing features: Free = share by WhatsApp, email or link; Pro starts with “All free tier features” and includes SMS sharing plus “Your custom logo, stamp or signature image”. A Pro user can upload, save and use **both** a custom logo and a custom stamp/signature on the same receipt (both frozen in `businessSnapshot` and returned by the public projection); existing uploads survive a downgrade unchanged, but new uploads/PUT URLs are rejected on Free.
 - Public projection never exposes customer phone/email, saved customers/items, payments or internal ids. Revoked/deleted links → `410 LINK_UNAVAILABLE`. `/v/:slug` injects OG/Twitter/`noindex` meta; default OG card is built from `assets/logo.png` with “Powered by Async Solutions”.
+- **Digital signatures (all tiers):** `BusinessProfile.signatureConfig` holds editable signature details (defaults resolved at read time from the owner's filled-in full name, account email and primary business phone via `utils/signature.js`). At finalize the signature is frozen into `businessSnapshot.signature` (`enabled`, `displayName`, `title`, email/phone stored blank when hidden, `style`, `imagePlacement`, `signedAt`, `DS-XXXXXXXX` ref) so Manager's Sign is never empty on Free or Pro, UNPAID or PAID. Pro keeps the custom stamp/signature image upload and can choose `imagePlacement: 'above' | 'instead'` relative to the typed signature. Customer signatures are optional: local-only by default, persisted only via `POST /public/invoices/:slug/signature` (`Save to this receipt`).
 - Security: bcrypt (cost 12), hashed OTPs with attempts/cooldown, Zod validation, uniform error envelope, helmet/cors/compression/mongo-sanitize/rate limits, idempotency via `draftKey`/`clientRequestId`, email HTML escaping.

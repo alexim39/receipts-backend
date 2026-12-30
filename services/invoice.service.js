@@ -11,6 +11,7 @@ const { AppError } = require('../utils/AppError');
 const { ensureQuota, getQuota } = require('./plan.service');
 const { toWaMeLink, smsHref } = require('../utils/phone');
 const { whatsappMessage, reminderMessage, publicLink } = require('./share.service');
+const { buildSignatureSnapshot, buildCustomerSignatureRef, publicCustomerSignature } = require('../utils/signature');
 
 const SETTING_KEYS = ['fullName'];
 const LAYOUT_STYLES = ['classic-booklet', 'modern-corporate', 'thermal-pos'];
@@ -222,6 +223,16 @@ async function finalizeInvoice(user, body) {
   }
   const summary = summarizePayments(totals.grandTotalMinor, payments);
 
+  // Digital signature: auto-generated from the owner's filled-in details and frozen on the snapshot.
+  const finalizedAt = new Date();
+  const snapshot = businessSnapshotFrom(business);
+  snapshot.capturedAt = finalizedAt;
+  snapshot.signature = buildSignatureSnapshot(user, business, {
+    invoiceNumber,
+    grandTotalMinor: totals.grandTotalMinor,
+    finalizedAt,
+  });
+
   const data = {
     userId: user._id,
     businessId: business._id,
@@ -246,11 +257,12 @@ async function finalizeInvoice(user, body) {
     payments,
     paymentClaimedAt: null,
     lastReminderSentAt: null,
-    businessSnapshot: businessSnapshotFrom(business),
+    businessSnapshot: snapshot,
+    customerSignature: null,
     notes: String(body.notes || '').trim(),
     isDeleted: false,
     deletedAt: null,
-    finalizedAt: new Date(),
+    finalizedAt,
   };
   if (body.clientRequestId) data.clientRequestId = body.clientRequestId;
   if (body.draftKey) data.draftKey = body.draftKey;
@@ -602,6 +614,7 @@ function publicInvoicePayload(inv) {
       balanceDueMinor: inv.balanceDueMinor || 0,
       notes: inv.notes || '',
       paymentClaimed: !!inv.paymentClaimedAt,
+      customerSignature: publicCustomerSignature(inv.customerSignature),
       currencyCode: code,
       currencySymbol: currencySymbol(code),
     },
@@ -614,6 +627,7 @@ function publicInvoicePayload(inv) {
       rcNumber: snap.rcNumber || '',
       logoUrl: snap.logoUrl || null,
       stampOrSignatureUrl: snap.stampOrSignatureUrl || null,
+      signature: snap.signature || null,
       templateConfig: {
         layoutStyle: t.layoutStyle || 'classic-booklet',
         primaryColor: t.primaryColor || '#008751',
@@ -629,6 +643,35 @@ function publicInvoicePayload(inv) {
       },
     },
   };
+}
+
+/**
+ * Optional customer signature saved to the receipt ("Save to this receipt" toggle).
+ * Only called when the customer explicitly opts in; otherwise the signature stays on
+ * their downloaded/printed copy only.
+ */
+async function signCustomerInvoice(slug, body) {
+  const state = await getPublicState(slug);
+  if (state.state === 'not_found') {
+    throw new AppError(404, 'NOT_FOUND', "We couldn't find this invoice. Please check the link and try again.");
+  }
+  if (state.state === 'gone') {
+    throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
+  }
+  const inv = state.invoice;
+  const now = new Date();
+  const displayName = String(body.displayName || '').trim();
+  const rawPhone = String(body.phone || '').trim();
+  const sig = {
+    displayName,
+    email: String(body.email || '').trim().toLowerCase(),
+    phone: rawPhone ? normalizePhone(rawPhone) || rawPhone : '',
+    style: ['classic', 'casual', 'minimal'].includes(body.style) ? body.style : 'classic',
+    signedAt: now,
+    ref: buildCustomerSignatureRef(inv.invoiceNumber || inv.receiptNumber || '', displayName, now),
+  };
+  await Invoice.updateOne({ _id: inv._id }, { $set: { customerSignature: sig } });
+  return { customerSignature: publicCustomerSignature(sig) };
 }
 
 async function claimPayment(slug) {
@@ -670,6 +713,7 @@ module.exports = {
   ownerInvoiceJson,
   getPublicState,
   publicInvoicePayload,
+  signCustomerInvoice,
   claimPayment,
   whatsappMessage,
   reminderMessage,

@@ -9,6 +9,7 @@ const { validate } = require('../middleware/validate');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { normalizePhone } = require('../utils/phone');
+const { businessJson } = require('../utils/signature');
 const {
   CURRENCY_CODES,
   LAYOUT_STYLES,
@@ -86,6 +87,18 @@ const templateSchema = z.object({
   footerNote: z.string().trim().max(300, 'Footer note is too long').optional(),
 });
 
+const signatureSchema = z.object({
+  enabled: z.boolean().optional(),
+  displayName: z.string().trim().max(120, 'Signature name is too long').optional(),
+  title: z.string().trim().max(120, 'Title is too long').optional(),
+  email: z.union([z.literal(''), z.string().email('Enter a valid email address').max(120)]).optional(),
+  phone: z.string().trim().max(30).optional(),
+  showEmail: z.boolean().optional(),
+  showPhone: z.boolean().optional(),
+  style: z.enum(['classic', 'casual', 'minimal']).optional(),
+  imagePlacement: z.enum(['above', 'instead']).optional(),
+});
+
 const businessSchema = z.object({
   businessName: z.string().trim().min(1, 'Enter your business name').max(160, 'Business name is too long'),
   tagline: z.string().trim().max(200, 'Tagline is too long').optional().default(''),
@@ -118,6 +131,7 @@ const businessSchema = z.object({
     .max(SAVED_CUSTOMERS_MAX, `You can save up to ${SAVED_CUSTOMERS_MAX} customers`)
     .optional(),
   onboardingCompleted: z.boolean().optional(),
+  signatureConfig: signatureSchema.optional(),
 });
 
 const mediaSchema = z.object({
@@ -145,12 +159,30 @@ function mergeTemplateConfig(existing, incoming) {
   };
 }
 
+function mergeSignatureConfig(existing, incoming) {
+  const base = existing && typeof existing.toObject === 'function' ? existing.toObject() : existing || {};
+  const inc = incoming || {};
+  const pick = (incVal, baseVal) => (incVal !== undefined ? incVal : baseVal);
+  const phoneRaw = pick(inc.phone, base.phone);
+  return {
+    enabled: pick(inc.enabled, base.enabled) !== false,
+    displayName: String(pick(inc.displayName, base.displayName) || '').trim(),
+    title: String(pick(inc.title, base.title) || '').trim(),
+    email: String(pick(inc.email, base.email) || '').trim().toLowerCase(),
+    phone: phoneRaw ? normalizePhone(String(phoneRaw)) || String(phoneRaw).trim() : '',
+    showEmail: pick(inc.showEmail, base.showEmail) !== false,
+    showPhone: pick(inc.showPhone, base.showPhone) !== false,
+    style: pick(inc.style, base.style) || 'classic',
+    imagePlacement: pick(inc.imagePlacement, base.imagePlacement) || 'above',
+  };
+}
+
 /* GET /api/v1/business */
 router.get(
   '/',
   asyncHandler(async (req, res) => {
     const business = await BusinessProfile.findOne({ userId: req.user._id });
-    res.json({ business: business || null });
+    res.json({ business: business ? businessJson(req.user, business) : null });
   })
 );
 
@@ -207,6 +239,9 @@ router.put(
     if (body.stampOrSignatureUrl !== undefined) data.stampOrSignatureUrl = body.stampOrSignatureUrl;
     if (body.savedItems !== undefined) data.savedItems = body.savedItems;
     if (body.savedCustomers !== undefined) data.savedCustomers = savedCustomers;
+    if (body.signatureConfig !== undefined) {
+      data.signatureConfig = mergeSignatureConfig(business && business.signatureConfig, body.signatureConfig);
+    }
 
     if (business) {
       Object.assign(business, data);
@@ -220,7 +255,7 @@ router.put(
       await req.user.save();
     }
 
-    res.json({ business });
+    res.json({ business: businessJson(req.user, business) });
   })
 );
 
@@ -337,7 +372,7 @@ router.delete(
     business[field] = null;
     await business.save();
     if (oldUrl) removeLocalUpload(oldUrl);
-    res.json({ business });
+    res.json({ business: businessJson(req.user, business) });
   })
 );
 

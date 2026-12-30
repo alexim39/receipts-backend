@@ -31,6 +31,21 @@ const templateConfigSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const signatureConfigSchema = new mongoose.Schema(
+  {
+    enabled: { type: Boolean, default: true },
+    displayName: { type: String, trim: true, default: '', maxlength: 120 },
+    title: { type: String, trim: true, default: '', maxlength: 120 },
+    email: { type: String, trim: true, lowercase: true, default: '', maxlength: 120 },
+    phone: { type: String, trim: true, default: '', maxlength: 30 },
+    showEmail: { type: Boolean, default: true },
+    showPhone: { type: Boolean, default: true },
+    style: { type: String, enum: ['classic', 'casual', 'minimal'], default: 'classic' },
+    imagePlacement: { type: String, enum: ['above', 'instead'], default: 'above' },
+  },
+  { _id: false }
+);
+
 const savedItemSchema = new mongoose.Schema(
   {
     description: { type: String, required: true, trim: true, maxlength: 200 },
@@ -73,6 +88,11 @@ const businessProfileSchema = new mongoose.Schema(
     },
     templateConfig: {
       type: templateConfigSchema,
+      default: () => ({}),
+    },
+    /** Digital signature details — defaults derived from the owner's filled-in profile. */
+    signatureConfig: {
+      type: signatureConfigSchema,
       default: () => ({}),
     },
   },

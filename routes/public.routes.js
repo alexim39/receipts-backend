@@ -1,11 +1,23 @@
 const express = require('express');
+const { z } = require('zod');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
+const { validate } = require('../middleware/validate');
 const { pricingPayload } = require('../services/plan.service');
 const { paystackConfigured } = require('../services/payment.service');
-const { getPublicState, publicInvoicePayload, claimPayment } = require('../services/invoice.service');
+const { getPublicState, publicInvoicePayload, claimPayment, signCustomerInvoice } = require('../services/invoice.service');
 
 const router = express.Router();
+
+const signatureSchema = z.object({
+  displayName: z.string().trim().min(1, 'Enter your name').max(120, 'Name is too long'),
+  email: z.preprocess(
+    (value) => (value === undefined || value === null ? '' : String(value).trim().toLowerCase()),
+    z.union([z.literal(''), z.string().email('Enter a valid email address').max(120)]).optional()
+  ),
+  phone: z.string().trim().max(30).optional().default(''),
+  style: z.enum(['classic', 'casual', 'minimal']).optional().default('classic'),
+});
 
 /* GET /api/v1/public/pricing */
 router.get(
@@ -35,6 +47,16 @@ router.post(
   '/invoices/:slug/claim-payment',
   asyncHandler(async (req, res) => {
     const result = await claimPayment(String(req.params.slug || ''));
+    res.json(result);
+  })
+);
+
+/* POST /api/v1/public/invoices/:slug/signature — optional customer signature saved to the receipt */
+router.post(
+  '/invoices/:slug/signature',
+  validate({ body: signatureSchema }),
+  asyncHandler(async (req, res) => {
+    const result = await signCustomerInvoice(String(req.params.slug || ''), req.body);
     res.json(result);
   })
 );

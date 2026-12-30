@@ -2,9 +2,10 @@
  * Live end-to-end smoke test against a RUNNING Receipts.online server and its real database.
  * It behaves like a real customer/business owner:
  *   register -> OTP verify -> OTP login -> forgot/reset password -> business setup ->
- *   free-plan gating -> draft + finalize invoice -> OG/public view -> claim payment ->
- *   partial/full payment -> receipt conversion -> payment reversal -> link revoke/regenerate ->
- *   reminder + email share -> free quota wall -> upgrade to Pro -> custom logo + stamp uploads ->
+ *   automatic digital signature defaults -> free-plan gating -> draft + finalize invoice ->
+ *   OG/public view -> optional customer signature -> claim payment -> partial/full payment ->
+ *   receipt conversion -> payment reversal -> link revoke/regenerate -> reminder + email share ->
+ *   free quota wall -> upgrade to Pro -> custom logo + stamp uploads + edited signature settings ->
  *   Pro receipt snapshot/public projection -> data export -> account deletion (cascade).
  *
  * A unique throwaway account is created and deleted at the end (even on failure).
@@ -161,6 +162,16 @@ async function main() {
   ok(bizPut.body.business.phones[0] === '+2348031234567' && bizPut.body.business.currencySymbol === '₦', 'phones normalized & currency symbol derived');
   const bizGet = await call('GET', '/business', undefined, token);
   ok(bizGet.body.business.templateConfig.layoutStyle === 'modern-corporate' && bizGet.body.business.savedItems.length === 2, 'profile persists in the database');
+  const sigDefaults = bizGet.body.business.signatureConfig;
+  ok(
+    sigDefaults &&
+      sigDefaults.enabled === true &&
+      sigDefaults.displayName === 'Adeola Balogun' &&
+      sigDefaults.title === 'Authorised Signatory' &&
+      sigDefaults.email === `smoke.${phone}@example.com` &&
+      sigDefaults.phone === '+2348031234567',
+    'automatic digital signature defaults derive from the owner’s filled-in details (name, title, email, phone)'
+  );
 
   /* ------------------------- 4. Free plan gating ------------------------- */
   console.log('\n4) Free-plan gating (custom logo & stamp are Pro features)');
@@ -206,6 +217,10 @@ async function main() {
   ok(inv.customer.phone === '+2348023456789', 'customer phone normalized to E.164');
   ok(inv.businessSnapshot.businessName === 'Adeola Fashion & Fabrics' && inv.businessSnapshot.templateConfig.bankDetails.accountNumber === '0123456789', 'business snapshot frozen on the invoice');
   ok(inv.businessSnapshot.logoUrl === null && inv.businessSnapshot.stampOrSignatureUrl === null, 'free-plan snapshot uses monogram + automatic text stamp (no custom logo/stamp)');
+  const sig = inv.businessSnapshot.signature || {};
+  ok(sig.enabled === true && sig.displayName === 'Adeola Balogun' && sig.title === 'Authorised Signatory', 'invoice snapshot carries the automatic digital signature (name + title)');
+  ok(sig.email === `smoke.${phone}@example.com` && sig.phone === '+2348031234567' && sig.style === 'classic' && sig.imagePlacement === 'above', 'signature shows email + phone by default with classic style');
+  ok(/^DS-[0-9A-F]{8}$/.test(sig.ref || '') && !!sig.signedAt, 'signature has a signed timestamp and verification reference (DS-XXXXXXXX)');
 
   const replay = await call('POST', '/invoices', invoicePayload, token);
   ok(replay.status === 200 && replay.body.invoice.id === inv.id, 'retried finalize is idempotent (no duplicate invoice)');
@@ -223,12 +238,28 @@ async function main() {
   ok(!pubRaw.includes('tunde@example.com') && !pubRaw.includes('+2348023456789'), 'customer phone/email are NOT exposed publicly');
   ok(!pubRaw.includes('passwordHash') && !pubRaw.includes('userId') && !pubRaw.includes('savedCustomers'), 'internal ids/saved data are NOT exposed publicly');
   ok(pub.body.invoice.customer.name === 'Tunde Motors' && pub.body.business.templateConfig.bankDetails.accountNumber === '0123456789', 'customer name + bank details shown to customer');
+  ok(pub.body.business.signature && pub.body.business.signature.ref === sig.ref && pub.body.business.signature.displayName === 'Adeola Balogun', 'public view exposes the owner signature + reference');
+  ok(pub.body.invoice.customerSignature === null, 'no customer signature until the customer adds one');
   const ogRes = await fetch(`${BASE}/v/${slug}`, { headers: { 'User-Agent': 'WhatsApp/2.23' } });
   const ogHtml = await ogRes.text();
   ok(ogRes.status === 200 && ogHtml.includes('property="og:title"') && ogHtml.includes('INV-0001') && ogHtml.includes('Adeola Fashion'), 'server injects OG meta for rich WhatsApp previews');
   ok(ogHtml.includes('noindex, nofollow'), 'public page is noindex');
   const unknownSlug = await call('GET', '/public/invoices/doesnotexist');
   ok(unknownSlug.status === 404, 'unknown link returns 404');
+
+  console.log('\n6b) Optional customer signature (saved to this receipt)');
+  const badCustSig = await call('POST', `/public/invoices/${slug}/signature`, { email: 'x@example.com' });
+  ok(badCustSig.status === 422, 'customer signature requires a name');
+  const custSign = await call('POST', `/public/invoices/${slug}/signature`, { displayName: 'Tunde Motors', email: 'tunde@example.com', phone: '08023456789', style: 'casual' });
+  ok(
+    custSign.status === 200 &&
+      custSign.body.customerSignature.displayName === 'Tunde Motors' &&
+      custSign.body.customerSignature.phone === '+2348023456789' &&
+      /^CS-[0-9A-F]{8}$/.test(custSign.body.customerSignature.ref || ''),
+    'customer can optionally save a signature to the receipt (CS-XXXXXXXX ref)'
+  );
+  const pubSigned = await call('GET', `/public/invoices/${slug}`);
+  ok(pubSigned.body.invoice.customerSignature && pubSigned.body.invoice.customerSignature.ref === custSign.body.customerSignature.ref, 'saved customer signature appears on the public receipt');
 
   /* ------------------------- 7. Claim + payments + reversal ------------------------- */
   console.log('\n7) “I’ve sent payment”, partial/full payment, receipt conversion & reversal');
@@ -302,14 +333,38 @@ async function main() {
   const stampMediaRes = await fetch(`${BASE}${stampUp.body.url}`);
   ok(stampMediaRes.status === 200 && stampMediaRes.headers.get('content-type') === 'image/webp', 'uploaded stamp is served as WebP');
 
-  const bizPro = await call('PUT', '/business', { ...businessPayload, logoUrl: logoUp.body.url, stampOrSignatureUrl: stampUp.body.url }, token);
+  const bizPro = await call(
+    'PUT',
+    '/business',
+    {
+      ...businessPayload,
+      logoUrl: logoUp.body.url,
+      stampOrSignatureUrl: stampUp.body.url,
+      signatureConfig: { displayName: 'Adeola B.', title: 'Creative Director', showPhone: false, style: 'casual', imagePlacement: 'instead' },
+    },
+    token
+  );
   ok(bizPro.status === 200 && bizPro.body.business.logoUrl === logoUp.body.url && bizPro.body.business.stampOrSignatureUrl === stampUp.body.url, 'Pro profile saves both custom logo and stamp');
+  ok(
+    bizPro.body.business.signatureConfig.displayName === 'Adeola B.' &&
+      bizPro.body.business.signatureConfig.title === 'Creative Director' &&
+      bizPro.body.business.signatureConfig.showPhone === false &&
+      bizPro.body.business.signatureConfig.style === 'casual' &&
+      bizPro.body.business.signatureConfig.imagePlacement === 'instead',
+    'owner can edit signature details, hide phone, change style and let the uploaded image replace the typed script'
+  );
   const proInvRes = await call('POST', '/invoices', { ...invoicePayload, draftKey: undefined, clientRequestId: 'smoke-pro-invoice', customer: { name: 'Pro Branding Customer', phone: '08023456789' }, items: [{ description: 'Custom outfit', quantity: 1, unitPriceMinor: 2500000 }], discountMinor: 0, vatRate: 0, saveCustomer: false, saveItems: false }, token);
   ok(proInvRes.status === 201, 'Pro invoice created');
   const proInv = proInvRes.body.invoice;
   ok(proInv.businessSnapshot.logoUrl === logoUp.body.url && proInv.businessSnapshot.stampOrSignatureUrl === stampUp.body.url, 'receipt snapshot freezes BOTH custom logo and custom stamp/signature');
+  const proSig = proInv.businessSnapshot.signature || {};
+  ok(
+    proSig.displayName === 'Adeola B.' && proSig.title === 'Creative Director' && proSig.phone === '' && proSig.style === 'casual' && proSig.imagePlacement === 'instead' && /^DS-[0-9A-F]{8}$/.test(proSig.ref || ''),
+    'Pro receipt signature uses the edited details (phone hidden, image replaces typed script)'
+  );
   const proPub = await call('GET', `/public/invoices/${proInv.publicSlug}`);
   ok(proPub.status === 200 && proPub.body.business.logoUrl === logoUp.body.url && proPub.body.business.stampOrSignatureUrl === stampUp.body.url, 'public receipt exposes both custom logo and stamp for rendering');
+  ok(proPub.body.business.signature && proPub.body.business.signature.ref === proSig.ref && proPub.body.business.signature.imagePlacement === 'instead', 'public Pro receipt exposes the custom signature settings');
   const proOg = await (await fetch(`${BASE}/v/${proInv.publicSlug}`)).text();
   ok(proOg.includes(`${BASE}${logoUp.body.url}`), 'OG preview image uses the business logo');
 
