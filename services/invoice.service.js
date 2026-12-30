@@ -8,10 +8,11 @@ const { todayWAT, isValidMonth, monthRangeWAT, dueState } = require('../utils/da
 const { normalizePhone } = require('../utils/phone');
 const { nextNumber } = require('../utils/counter');
 const { AppError } = require('../utils/AppError');
-const { ensureQuota, getQuota } = require('./plan.service');
+const { ensureQuota, getQuota, startTrialIfEligible } = require('./plan.service');
 const { toWaMeLink, smsHref } = require('../utils/phone');
 const { whatsappMessage, reminderMessage, publicLink } = require('./share.service');
 const { buildSignatureSnapshot, buildCustomerSignatureRef, publicCustomerSignature } = require('../utils/signature');
+const notifications = require('./notification.service');
 
 const SETTING_KEYS = ['fullName'];
 const LAYOUT_STYLES = ['classic-booklet', 'modern-corporate', 'thermal-pos'];
@@ -182,6 +183,25 @@ function syncDocumentTypeAfterPayment(inv) {
   }
 }
 
+/**
+ * Recompute paid/balance/status and remember the latest active payment method
+ * (used for the dashboard "Paid online" badge). Mirrors summarizePayments().
+ */
+function applyPaymentSummary(inv) {
+  const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
+  inv.amountPaidMinor = summary.amountPaidMinor;
+  inv.balanceDueMinor = summary.balanceDueMinor;
+  inv.status = summary.status;
+  const reversed = new Set(
+    (inv.payments || [])
+      .filter((p) => p.type === 'reversal' && p.reversalOf)
+      .map((p) => String(p.reversalOf))
+  );
+  const active = (inv.payments || []).filter((p) => p.type === 'payment' && !reversed.has(String(p._id)));
+  inv.lastPaymentMethod = active.length ? active[active.length - 1].method || '' : '';
+  return summary;
+}
+
 async function finalizeInvoice(user, body) {
   // 1. Idempotent replay by clientRequestId
   if (body.clientRequestId) {
@@ -197,7 +217,9 @@ async function finalizeInvoice(user, body) {
     draftDoc = await Invoice.findOne({ userId: user._id, draftKey: body.draftKey, isDraft: true });
   }
 
-  // 3. Quota (only charged for actual new finalizations)
+  // 3. First finalized invoice starts the one-time 14-day Pro trial (no-op if not eligible).
+  //    Quota is then checked against the effective plan (trial = unlimited).
+  await startTrialIfEligible(user);
   await ensureQuota(user);
 
   // 4. Business snapshot & totals
@@ -255,6 +277,7 @@ async function finalizeInvoice(user, body) {
     balanceDueMinor: summary.balanceDueMinor,
     status: summary.status,
     payments,
+    lastPaymentMethod: isReceipt && totals.grandTotalMinor > 0 ? 'other' : '',
     paymentClaimedAt: null,
     lastReminderSentAt: null,
     businessSnapshot: snapshot,
@@ -314,10 +337,7 @@ async function updateInvoice(user, id, body) {
   inv.grandTotalMinor = totals.grandTotalMinor;
   if (body.notes !== undefined) inv.notes = String(body.notes || '').trim();
 
-  const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
-  inv.amountPaidMinor = summary.amountPaidMinor;
-  inv.balanceDueMinor = summary.balanceDueMinor;
-  inv.status = summary.status;
+  applyPaymentSummary(inv);
   syncDocumentTypeAfterPayment(inv);
 
   await inv.save();
@@ -361,10 +381,7 @@ async function recordPayment(user, id, body) {
     ...(body.clientRequestId ? { clientRequestId: body.clientRequestId } : {}),
   });
 
-  const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
-  inv.amountPaidMinor = summary.amountPaidMinor;
-  inv.balanceDueMinor = summary.balanceDueMinor;
-  inv.status = summary.status;
+  applyPaymentSummary(inv);
 
   if (inv.status === 'PAID' && inv.documentType === 'INVOICE') {
     inv.documentType = 'RECEIPT';
@@ -396,10 +413,7 @@ async function reversePayment(user, id, paymentId) {
     reference: payment.reference || '',
   });
 
-  const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
-  inv.amountPaidMinor = summary.amountPaidMinor;
-  inv.balanceDueMinor = summary.balanceDueMinor;
-  inv.status = summary.status;
+  applyPaymentSummary(inv);
   syncDocumentTypeAfterPayment(inv);
 
   await inv.save();
@@ -421,6 +435,9 @@ function listItem(doc, currencyCode) {
     amountPaidMinor: doc.amountPaidMinor || 0,
     balanceDueMinor: doc.balanceDueMinor || 0,
     status: doc.status,
+    /** Latest active payment method (e.g. 'online') — drives the dashboard "Paid online" badge. */
+    lastPaymentMethod: doc.lastPaymentMethod || '',
+    paidOnline: doc.status === 'PAID' && doc.lastPaymentMethod === 'online',
     issueDate: doc.issueDate,
     dueDate: doc.dueDate || null,
     dueState: doc.status === 'PAID' ? null : dueState(doc.dueDate),
@@ -581,8 +598,12 @@ async function getPublicState(slug) {
   return { state: 'ok', invoice: inv };
 }
 
-/** STRICT allowlist — never add customer phone/email, saved data, payments or internal ids here. */
-function publicInvoicePayload(inv) {
+/**
+ * STRICT allowlist — never add customer phone/email, saved data, payments or internal ids here.
+ * `options.showFooter` is computed live from the owner's current plan (Pro/Business hide the
+ * "Powered by Receipts.online" footer). It is deliberately NOT frozen in the snapshot.
+ */
+function publicInvoicePayload(inv, options = {}) {
   const snap = inv.businessSnapshot || {};
   const code = snap.currencyCode || 'NGN';
   const t = snap.templateConfig || {};
@@ -614,6 +635,8 @@ function publicInvoicePayload(inv) {
       balanceDueMinor: inv.balanceDueMinor || 0,
       notes: inv.notes || '',
       paymentClaimed: !!inv.paymentClaimedAt,
+      /** True when the customer can pay the outstanding balance online (Paystack) from this link. */
+      canPayOnline: options.canPayOnline === true,
       customerSignature: publicCustomerSignature(inv.customerSignature),
       currencyCode: code,
       currencySymbol: currencySymbol(code),
@@ -628,6 +651,7 @@ function publicInvoicePayload(inv) {
       logoUrl: snap.logoUrl || null,
       stampOrSignatureUrl: snap.stampOrSignatureUrl || null,
       signature: snap.signature || null,
+      showFooter: options.showFooter !== false,
       templateConfig: {
         layoutStyle: t.layoutStyle || 'classic-booklet',
         primaryColor: t.primaryColor || '#008751',
@@ -749,8 +773,17 @@ async function claimPayment(slug) {
   if (state.invoice.status === 'PAID') {
     throw new AppError(409, 'INVOICE_ALREADY_PAID', 'This has already been marked as paid. Thank you!');
   }
+  let newlyClaimed = false;
   if (!state.invoice.paymentClaimedAt) {
-    await Invoice.updateOne({ _id: state.invoice._id, paymentClaimedAt: null }, { $set: { paymentClaimedAt: new Date() } });
+    const result = await Invoice.updateOne(
+      { _id: state.invoice._id, paymentClaimedAt: null },
+      { $set: { paymentClaimedAt: new Date() } }
+    );
+    newlyClaimed = !!(result && result.modifiedCount);
+  }
+  if (newlyClaimed) {
+    // Best-effort email to the owner ("Customer says they've paid") — never blocks the customer.
+    notifications.notifyPaymentClaimed(state.invoice).catch(() => {});
   }
   return { claimed: true };
 }

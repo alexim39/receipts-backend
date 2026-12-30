@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import crypto from 'crypto';
@@ -8,6 +8,14 @@ process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-access-secret';
 process.env.JWT_REFRESH_SECRET = 'test-refresh-secret';
 process.env.CLIENT_URL = 'http://localhost:4200';
+// Keep the canonical base URL deterministic even though .env sets APP_BASE_URL for production.
+process.env.APP_BASE_URL = '';
+// Never send real SMS from tests: force the console fallback.
+process.env.BULKSMS_API_TOKEN = '';
+process.env.SMS_PROVIDER = 'console';
+// Admin console tests: this email is auto-promoted to admin on login.
+process.env.ADMIN_EMAILS = 'admin@example.com';
+process.env.ADMIN_PHONES = '';
 process.env.SUPPORT_WHATSAPP = '2348000000000';
 process.env.PRO_PRICE_NGN = '2500';
 process.env.PAYSTACK_SECRET_KEY = 'sk_test_receipt_online';
@@ -19,6 +27,13 @@ process.env.EMAIL_HOST = '';
 
 let app;
 let mongo;
+// Model constructors / helpers come from the same module graph as the app (avoids double-evaluating
+// Mongoose model files in the test runner).
+let User;
+let BusinessProfile;
+let Invoice;
+let ReminderLog;
+let processAutomatedReminders;
 
 const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
@@ -35,6 +50,11 @@ beforeAll(async () => {
   const mod = await import('../app.js');
   const createApp = mod.createApp || (mod.default && mod.default.createApp);
   app = createApp();
+  User = mongoose.model('User');
+  BusinessProfile = mongoose.model('BusinessProfile');
+  Invoice = mongoose.model('Invoice');
+  ReminderLog = mongoose.model('ReminderLog');
+  processAutomatedReminders = mod.processAutomatedReminders;
 }, 240000);
 
 afterAll(async () => {
@@ -637,6 +657,8 @@ describe('Plans, quota & upgrade', () => {
   it('enforces 10 finalized invoices per WAT month, allows Pro upgrade, and does not charge drafts', async () => {
     const u = await registerAndVerify();
     await setupBusiness(u.token);
+    // This account has already used its one-time Pro trial — the Free quota applies.
+    await User.updateOne({ phone: u.normalizedPhone }, { $set: { trialUsedAt: true, trialStartedAt: null, trialEndsAt: null } });
 
     const pricing = await api().get('/api/v1/public/pricing');
     expect(pricing.status).toBe(200);
@@ -1057,4 +1079,1004 @@ describe('Branding propagation & media cleanup', () => {
     expect(afterSig.body.invoice.businessSnapshot.signature.phone).toBe('');
     expect((await api().get(`/api/v1/public/invoices/${slug}`)).body.business.signature.displayName).toBe('New Signer');
   });
+});
+
+describe('Pricing tiers & 14-day Pro trial', () => {
+  it('exposes all four tiers and the 14-day Pro trial on /public/pricing', async () => {
+    const pricing = await api().get('/api/v1/public/pricing');
+    expect(pricing.status).toBe(200);
+    expect(pricing.body.tiers.map((t) => t.id)).toEqual(['free', 'starter', 'pro', 'business']);
+    const starter = pricing.body.tiers.find((t) => t.id === 'starter');
+    expect(starter.priceNgn).toBe(1000);
+    expect(starter.annualPriceNgn).toBe(10000);
+    expect(starter.limit).toBe(50);
+    const pro = pricing.body.tiers.find((t) => t.id === 'pro');
+    expect(pro.priceNgn).toBe(2500);
+    expect(pro.annualPriceNgn).toBe(25000);
+    expect(pro.limit).toBeNull();
+    const business = pricing.body.tiers.find((t) => t.id === 'business');
+    expect(business.priceNgn).toBe(7500);
+    expect(business.annualPriceNgn).toBe(75000);
+    expect(business.features.some((f) => /csv/i.test(f))).toBe(true);
+    expect(pricing.body.trial.days).toBe(14);
+    expect(pricing.body.trial.plan).toBe('pro');
+    // Backwards-compatible keys for older clients.
+    expect(pricing.body.free.limit).toBe(10);
+    expect(pricing.body.pro.features[0]).toBe('All free tier features');
+  });
+
+  it('starts a one-time 14-day Pro trial on the first finalized invoice, unlocks Pro features, then falls back to Free', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+
+    const before = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(before.body.user.plan).toBe('free');
+    expect(before.body.user.entitlements.isTrial).toBe(false);
+    expect(before.body.user.entitlements.trial.available).toBe(true);
+    expect(before.body.user.entitlements.limits.monthlyInvoices).toBe(10);
+
+    const first = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(first.status).toBe(201);
+    const slug = first.body.invoice.publicSlug;
+
+    const during = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(during.body.user.entitlements.isTrial).toBe(true);
+    expect(during.body.user.entitlements.effectivePlan).toBe('pro');
+    expect(during.body.user.entitlements.isPro).toBe(true);
+    expect(during.body.user.entitlements.trial.daysLeft).toBeGreaterThanOrEqual(13);
+    expect(during.body.user.entitlements.limits.monthlyInvoices).toBeNull();
+    expect(during.body.user.entitlements.trial.available).toBe(false);
+
+    // Pro footer hiding applies during the trial (computed live, not frozen in the snapshot).
+    const pubTrial = await api().get(`/api/v1/public/invoices/${slug}`);
+    expect(pubTrial.body.business.showFooter).toBe(false);
+
+    // Trial = unlimited invoices: 10 more succeed (11 total > Free limit of 10).
+    for (let i = 0; i < 10; i++) {
+      const res = await createInvoice(u.token, { items: [{ description: `Item ${i}`, quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+      expect(res.status).toBe(201);
+    }
+
+    // Simulate trial expiry (dev-only helper) → back on Free with over-limit usage.
+    const expired = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({
+      plan: 'free',
+      trialUsed: true,
+      trialEndsAt: new Date(Date.now() - 60000).toISOString(),
+    });
+    expect(expired.status).toBe(200);
+    expect(expired.body.user.entitlements.isTrial).toBe(false);
+    expect(expired.body.user.entitlements.effectivePlan).toBe('free');
+
+    const blocked = await createInvoice(u.token, { items: [{ description: 'One too many', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(blocked.status).toBe(402);
+    expect(blocked.body.error.code).toBe('PLAN_LIMIT_REACHED');
+    expect(blocked.body.error.meta.plan).toBe('free');
+    expect(blocked.body.error.meta.limit).toBe(10);
+    expect(blocked.body.error.meta.used).toBe(11);
+
+    // Footer returns for free-plan accounts (computed live on already-issued invoices too).
+    const pubFree = await api().get(`/api/v1/public/invoices/${slug}`);
+    expect(pubFree.body.business.showFooter).toBe(true);
+
+    // A used trial cannot be started again.
+    const retryTrial = await api().post('/api/v1/payments/trial').set(auth(u.token));
+    expect(retryTrial.status).toBe(200);
+    expect(retryTrial.body.started).toBe(false);
+    expect(retryTrial.body.user.entitlements.isTrial).toBe(false);
+
+    // Starter: 50 invoices, SMS + reminders, but no custom branding and footer stays.
+    const starter = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'starter' });
+    expect(starter.status).toBe(200);
+    expect(starter.body.user.entitlements.effectivePlan).toBe('starter');
+    expect(starter.body.user.entitlements.limits.monthlyInvoices).toBe(50);
+    expect(starter.body.user.entitlements.features.smsSharing).toBe(true);
+    expect(starter.body.user.entitlements.features.automatedReminders).toBe(true);
+    expect(starter.body.user.entitlements.features.customBranding).toBe(false);
+    const starterLogo = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(starterLogo.status).toBe(403);
+    expect(starterLogo.body.error.code).toBe('PRO_FEATURE');
+    const pubStarter = await api().get(`/api/v1/public/invoices/${slug}`);
+    expect(pubStarter.body.business.showFooter).toBe(true);
+
+    // Pro: custom branding works and the footer hides.
+    const pro = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'pro' });
+    expect(pro.status).toBe(200);
+    const proLogo = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(proLogo.status).toBe(201);
+    const pubPro = await api().get(`/api/v1/public/invoices/${slug}`);
+    expect(pubPro.body.business.showFooter).toBe(false);
+  });
+
+  it('starts the trial manually for accounts that have not invoiced yet (once only)', async () => {
+    const u = await registerAndVerify();
+    const start = await api().post('/api/v1/payments/trial').set(auth(u.token));
+    expect(start.status).toBe(200);
+    expect(start.body.started).toBe(true);
+    expect(start.body.user.entitlements.isTrial).toBe(true);
+    const again = await api().post('/api/v1/payments/trial').set(auth(u.token));
+    expect(again.body.started).toBe(false);
+  });
+
+  it('adds a paid period on top of the remaining trial days', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    const first = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(first.status).toBe(201);
+    const before = await api().get('/api/v1/auth/me').set(auth(u.token));
+    const trialEndsAt = new Date(before.body.user.entitlements.trial.endsAt).getTime();
+    expect(trialEndsAt).toBeGreaterThan(Date.now() + 13 * 86400000);
+
+    const upgraded = await api().post('/api/v1/payments/dev-upgrade').set(auth(u.token));
+    expect(upgraded.status).toBe(200);
+    expect(upgraded.body.user.plan).toBe('pro');
+    const renewal = new Date(upgraded.body.user.planRenewsAt).getTime();
+    expect(renewal).toBeGreaterThanOrEqual(trialEndsAt + 30 * 86400000 - 5000);
+    expect(upgraded.body.user.entitlements.isTrial).toBe(false);
+    expect(upgraded.body.user.entitlements.isPaid).toBe(true);
+  });
+
+  it('exports invoices as CSV for Business accounts only', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    await createInvoice(u.token, { items: [{ description: 'Cement "Grade 42"', quantity: 2, unitPriceMinor: 50000 }], discountMinor: 0 });
+    // Trial (Pro features) does not include CSV export — it is a Business feature.
+    const denied = await api().get('/api/v1/invoices/export.csv').set(auth(u.token));
+    expect(denied.status).toBe(403);
+    expect(denied.body.error.code).toBe('PRO_FEATURE');
+    expect(denied.body.error.meta.requiredPlan).toBe('business');
+
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'business' });
+    const csv = await api().get('/api/v1/invoices/export.csv').set(auth(u.token));
+    expect(csv.status).toBe(200);
+    expect(csv.headers['content-type']).toContain('text/csv');
+    expect(csv.headers['content-disposition']).toContain('attachment');
+    expect(csv.text).toContain('Invoice Number');
+    expect(csv.text).toContain('INV-0001');
+    expect(csv.text).toContain('Cement ""Grade 42""');
+    expect(csv.text).toContain('"1000.00"');
+  });
+
+  it('sends automated reminders once per invoice when opted in, and never for opted-out businesses', async () => {
+    const { todayWAT } = await import('../utils/dates.js');
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    const put = await api().put('/api/v1/business').set(auth(u.token)).send(businessPayload({ automatedReminders: true }));
+    expect(put.status).toBe(200);
+    expect(put.body.business.automatedReminders).toBe(true);
+
+    const due = await createInvoice(u.token, { dueDate: todayWAT(), items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(due.status).toBe(201);
+
+    const firstRun = await processAutomatedReminders(new Date());
+    expect(firstRun.sentEmail).toBeGreaterThanOrEqual(1);
+    const logs = await ReminderLog.find({ invoiceId: due.body.invoice.id });
+    expect(logs.length).toBe(1);
+    expect(logs[0].channel).toBe('email');
+    expect(logs[0].status).toBe('sent');
+    const invoiceAfter = await Invoice.findById(due.body.invoice.id).lean();
+    expect(invoiceAfter.lastReminderSentAt).toBeTruthy();
+
+    // Running again sends nothing (idempotent).
+    const secondRun = await processAutomatedReminders(new Date());
+    expect(secondRun.sentEmail).toBe(0);
+
+    // Opting out stops automated reminders for a new due invoice.
+    await BusinessProfile.updateOne({ userId: u.user.id }, { $set: { automatedReminders: false } });
+    const due2 = await createInvoice(u.token, { dueDate: todayWAT(), items: [{ description: 'Pipe', quantity: 1, unitPriceMinor: 50000 }], discountMinor: 0 });
+    expect(due2.status).toBe(201);
+    const thirdRun = await processAutomatedReminders(new Date());
+    expect(thirdRun.sentEmail).toBe(0);
+    expect(await ReminderLog.countDocuments({ invoiceId: due2.body.invoice.id })).toBe(0);
+  });
+});
+
+describe('OTP delivery channels & production safety', () => {
+  it('supports requesting the OTP by email and resetting the password via an email identifier', async () => {
+    const email = 'otp.mail.user@example.com';
+    const u = await registerAndVerify({ email });
+    // register + verify clears otpLastSentAt, so a fresh code can be requested immediately.
+    const otpReq = await api().post('/api/v1/auth/otp/request').send({ phone: u.phone, channel: 'email' });
+    expect(otpReq.status).toBe(200);
+    expect(otpReq.body.channel).toBe('email');
+    expect(otpReq.body.emailHint).toMatch(/@example\.com$/);
+    expect(otpReq.body.devOtp).toMatch(/^\d{6}$/);
+    const login = await api().post('/api/v1/auth/otp/login').send({ phone: u.phone, code: otpReq.body.devOtp });
+    expect(login.status).toBe(200);
+
+    const forgot = await api().post('/api/v1/auth/forgot-password').send({ identifier: email });
+    expect(forgot.status).toBe(200);
+    expect(forgot.body.channel).toBe('email');
+    const verified = await api().post('/api/v1/auth/verify-reset-otp').send({ identifier: email, code: forgot.body.devOtp });
+    expect(verified.status).toBe(200);
+    expect(verified.body.resetToken).toBeTruthy();
+  });
+
+  it('rejects email channel requests for accounts without an email address', async () => {
+    const u = await registerAndVerify();
+    const res = await api().post('/api/v1/auth/otp/request').send({ phone: u.phone, channel: 'email' });
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    expect(res.body.error.fields.channel).toBeTruthy();
+  });
+
+  it('never exposes devOtp in production and fails clearly when no delivery channel is configured', async () => {
+    const u = await registerAndVerify({ email: 'prod.otp@example.com' });
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const res = await api().post('/api/v1/auth/forgot-password').send({ identifier: u.normalizedPhone });
+      expect(res.status).toBe(502);
+      expect(res.body.error.code).toBe('SMS_DELIVERY_FAILED');
+      expect(res.body.devOtp).toBeUndefined();
+      expect(JSON.stringify(res.body)).not.toMatch(/devOtp/);
+    } finally {
+      process.env.NODE_ENV = prevEnv;
+    }
+  });
+});
+
+describe('Admin API & admin app', () => {
+  it('restricts admin endpoints to admins, promotes ADMIN_EMAILS accounts and audits plan changes', async () => {
+    const plain = await registerAndVerify();
+    await setupBusiness(plain.token);
+    const denied = await api().get('/api/v1/admin/overview').set(auth(plain.token));
+    expect(denied.status).toBe(403);
+    expect(denied.body.error.code).toBe('FORBIDDEN');
+
+    const admin = await registerAndVerify({ email: 'admin@example.com', fullName: 'Admin Owner' });
+    const me = await api().get('/api/v1/admin/me').set(auth(admin.token));
+    expect(me.status).toBe(200);
+    expect(me.body.user.isAdmin).toBe(true);
+    expect(me.body.user.role).toBe('admin');
+
+    const overview = await api().get('/api/v1/admin/overview').set(auth(admin.token));
+    expect(overview.status).toBe(200);
+    expect(overview.body.users.total).toBeGreaterThanOrEqual(2);
+    expect(overview.body.plans).toHaveProperty('free');
+    expect(typeof overview.body.revenue.mrrMinor).toBe('number');
+    expect(overview.body.services.sms.provider).toBe('console'); // token blanked in tests
+    expect(Array.isArray(overview.body.recentUsers)).toBe(true);
+
+    const search = await api().get('/api/v1/admin/users').query({ q: 'Admin Owner' }).set(auth(admin.token));
+    expect(search.status).toBe(200);
+    expect(search.body.items.some((x) => x.id === admin.user.id)).toBe(true);
+
+    const targetId = plain.user.id;
+    const changed = await api()
+      .post(`/api/v1/admin/users/${targetId}/plan`)
+      .set(auth(admin.token))
+      .send({ plan: 'starter', days: 45, note: 'Test upgrade' });
+    expect(changed.status).toBe(200);
+    expect(changed.body.user.plan).toBe('starter');
+    expect(changed.body.user.effectivePlan).toBe('starter');
+    const savedTarget = await User.findById(targetId).lean();
+    const daysLeft = (new Date(savedTarget.planRenewsAt).getTime() - Date.now()) / 86400000;
+    expect(daysLeft).toBeGreaterThan(44);
+    expect(daysLeft).toBeLessThan(46);
+
+    const detail = await api().get(`/api/v1/admin/users/${targetId}`).set(auth(admin.token));
+    expect(detail.status).toBe(200);
+    expect(detail.body.user.businessName).toBe('Chinedu & Sons Building Materials');
+    expect(Array.isArray(detail.body.recentInvoices)).toBe(true);
+
+    const invoices = await api().get('/api/v1/admin/invoices').query({ q: 'INV-' }).set(auth(admin.token));
+    expect(invoices.status).toBe(200);
+    expect(invoices.body).toHaveProperty('items');
+
+    const audit = await api().get('/api/v1/admin/audit').set(auth(admin.token));
+    expect(audit.status).toBe(200);
+    expect(audit.body.items[0].action).toBe('user.plan.update');
+    expect(audit.body.items[0].meta.note).toBe('Test upgrade');
+
+    // Downgrade to Free immediately.
+    const free = await api()
+      .post(`/api/v1/admin/users/${targetId}/plan`)
+      .set(auth(admin.token))
+      .send({ plan: 'free', note: 'Refund' });
+    expect(free.status).toBe(200);
+    expect(free.body.user.plan).toBe('free');
+    expect(free.body.user.planRenewsAt).toBeNull();
+  });
+
+  it('serves the Angular admin app at /admin and keeps it out of search engines', async () => {
+    const page = await api().get('/admin');
+    expect(page.status).toBe(200);
+    expect(page.headers['content-type']).toContain('text/html');
+    expect(page.text).toContain('<base href="/admin/"/>');
+    expect(page.text).toContain('<app-root>');
+    expect(page.text).toContain('noindex, nofollow');
+    const scriptMatch = /src="(main-[^"]+\.js)"/.exec(page.text);
+    expect(scriptMatch).toBeTruthy();
+    const js = await api().get(`/admin/${scriptMatch[1]}`);
+    expect(js.status).toBe(200);
+    expect(js.headers['content-type']).toMatch(/javascript/);
+    const cssMatch = /href="(styles-[^"]+\.css)"/.exec(page.text);
+    expect(cssMatch).toBeTruthy();
+    const css = await api().get(`/admin/${cssMatch[1]}`);
+    expect(css.status).toBe(200);
+    expect(css.headers['content-type']).toMatch(/css/);
+    // Deep links under /admin are handled by the SPA fallback too (hash routing on the client).
+    const deep = await api().get('/admin/payments');
+    expect(deep.status).toBe(200);
+    expect(deep.text).toContain('<app-root>');
+    const robots = await api().get('/robots.txt');
+    expect(robots.text).toContain('Disallow: /admin');
+  });
+});
+
+describe('Signup attribution & referral links', () => {
+  it('credits ?ref=<receipt slug> signups to the issuing business, stores campaign/UTM codes, and reports them to admins', async () => {
+    // Referrer business with one issued invoice whose public link people share.
+    const owner = await registerAndVerify({ fullName: 'Chinedu Owner' });
+    await setupBusiness(owner.token, { businessName: 'Chinedu & Sons Building Materials' });
+    const created = await createInvoice(owner.token, {
+      items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(created.status).toBe(201);
+    const slug = created.body.invoice.publicSlug;
+
+    // 1) Receipt-link referral (the "Powered by Receipts.online" footer on /v/:slug → /?ref=<slug>).
+    const phoneA = nextPhone();
+    // First attempt carries no attribution; a later attempt (after the 30s OTP cooldown) does.
+    const regA0 = await api()
+      .post('/api/v1/auth/register')
+      .send({ fullName: 'Referred Buyer', phone: phoneA, password: 'Password123!' });
+    expect(regA0.status).toBe(201);
+    const expireOtpCooldown = async (phone) => {
+      await User.updateOne({ phone }, { $set: { otpLastSentAt: new Date(Date.now() - 60000) } });
+    };
+    await expireOtpCooldown(regA0.body.phone);
+    const regA = await api()
+      .post('/api/v1/auth/register')
+      .send({
+        fullName: 'Referred Buyer',
+        phone: phoneA,
+        password: 'Password123!',
+        attribution: {
+          ref: slug,
+          utmSource: 'WhatsApp',
+          utmMedium: 'Receipt',
+          utmCampaign: 'Market-Day',
+          landingPath: `/?ref=${slug}&utm_source=WhatsApp`,
+          externalReferrer: 'https://www.tiktok.com/@market',
+        },
+      });
+    expect(regA.status).toBe(201);
+    // A further (still unverified) registration attempt must not overwrite the first touch.
+    await expireOtpCooldown(regA.body.phone);
+    const again = await api()
+      .post('/api/v1/auth/register')
+      .send({ fullName: 'Referred Buyer', phone: phoneA, password: 'Password123!', attribution: { ref: 'other-campaign' } });
+    expect(again.status).toBe(201);
+    const verA = await api().post('/api/v1/auth/verify-otp').send({ phone: phoneA, code: again.body.devOtp });
+    expect(verA.status).toBe(200);
+    // Attribution is internal analytics: never exposed on the user's own session payload.
+    expect(JSON.stringify(verA.body.user)).not.toContain('acquisition');
+    expect(JSON.stringify(verA.body.user)).not.toContain('referrer');
+
+    const ownerDoc = await User.findOne({ phone: owner.normalizedPhone }).lean();
+    const bizDoc = await BusinessProfile.findOne({ userId: ownerDoc._id }).lean();
+    const docA = await User.findOne({ phone: verA.body.user.phone }).lean();
+    expect(docA.acquisition).toMatchObject({
+      kind: 'receipt',
+      ref: slug,
+      referrerSlug: slug,
+      referrerBusinessName: 'Chinedu & Sons Building Materials',
+      utmSource: 'whatsapp',
+      utmMedium: 'receipt',
+      utmCampaign: 'market-day',
+      landingPath: '/',
+      externalReferrer: 'tiktok.com',
+    });
+    expect(String(docA.acquisition.referrerUserId)).toBe(String(ownerDoc._id));
+    expect(String(docA.acquisition.referrerBusinessId)).toBe(String(bizDoc._id));
+    expect(docA.acquisition.capturedAt).toBeInstanceOf(Date);
+
+    // 2) Any other ?ref= value is a campaign / partner code, lowercased for grouping.
+    const phoneB = nextPhone();
+    const regB = await api()
+      .post('/api/v1/auth/register')
+      .send({
+        fullName: 'Campaign Signup',
+        phone: phoneB,
+        password: 'Password123!',
+        attribution: { ref: 'Instagram-Bio', landingPath: '/', utmSource: 'Instagram' },
+      });
+    expect(regB.status).toBe(201);
+    const docB = await User.findOne({ phone: regB.body.phone }).lean();
+    expect(docB.acquisition.kind).toBe('campaign');
+    expect(docB.acquisition.ref).toBe('instagram-bio');
+    expect(docB.acquisition.referrerUserId).toBeNull();
+    expect(docB.acquisition.referrerSlug).toBe('');
+    expect(docB.acquisition.landingPath).toBe('/');
+
+    // 3) UTM-only signup: kind 'none' with the UTM + external referrer captured.
+    const phoneC = nextPhone();
+    const regC = await api()
+      .post('/api/v1/auth/register')
+      .send({
+        fullName: 'UTM Signup',
+        phone: phoneC,
+        password: 'Password123!',
+        attribution: { utmSource: 'TikTok', utmCampaign: 'Launch', externalReferrer: 'https://www.tiktok.com/@shop' },
+      });
+    expect(regC.status).toBe(201);
+    const docC = await User.findOne({ phone: regC.body.phone }).lean();
+    expect(docC.acquisition).toMatchObject({ kind: 'none', ref: '', utmSource: 'tiktok', utmCampaign: 'launch', externalReferrer: 'tiktok.com' });
+
+    // 4) Junk attribution is sanitised or ignored — it never blocks a signup.
+    const phoneD = nextPhone();
+    const regD = await api()
+      .post('/api/v1/auth/register')
+      .send({
+        fullName: 'Sanitised Signup',
+        phone: phoneD,
+        password: 'Password123!',
+        attribution: { ref: '<script>alert(1)</script>', utmSource: '  TikTok  ' },
+      });
+    expect(regD.status).toBe(201);
+    const docD = await User.findOne({ phone: regD.body.phone }).lean();
+    expect(docD.acquisition.kind).toBe('none');
+    expect(docD.acquisition.ref).toBe('');
+    expect(docD.acquisition.utmSource).toBe('tiktok');
+
+    const phoneE = nextPhone();
+    const regE = await api()
+      .post('/api/v1/auth/register')
+      .send({ fullName: 'No Attribution', phone: phoneE, password: 'Password123!', attribution: 'not-an-object' });
+    expect(regE.status).toBe(201);
+    const docE = await User.findOne({ phone: regE.body.phone }).lean();
+    expect(docE.acquisition).toBeUndefined();
+
+    // 5) Anonymous attributed visits (clicks on ?ref= / UTM links) → visit → signup conversion.
+    const visit = (visitorId, attribution) => api().post('/api/v1/public/visits').send({ visitorId, attribution });
+    // Receipt-link footer click: counted once per visitor per referring business per WAT day.
+    const v1 = await visit('visitor-aaaa-1111', { ref: slug, landingPath: `/?ref=${slug}` });
+    expect(v1.status).toBe(200);
+    expect(v1.body.recorded).toBe(true);
+    const v1Again = await visit('visitor-aaaa-1111', { ref: slug, landingPath: `/?ref=${slug}` });
+    expect(v1Again.status).toBe(200);
+    expect(v1Again.body.recorded).toBe(false); // reload / repeat click on the same day
+    const v2 = await visit('visitor-bbbb-2222', { ref: slug, landingPath: '/' });
+    expect(v2.body.recorded).toBe(true);
+    // Campaign code visit (lowercased to match the campaign signup grouping).
+    const v3 = await visit('visitor-cccc-3333', { ref: 'Instagram-Bio', landingPath: '/', utmSource: 'Instagram' });
+    expect(v3.body.recorded).toBe(true);
+    // UTM-only visit.
+    const v4 = await visit('visitor-dddd-4444', { utmSource: 'TikTok', utmMedium: 'bio', landingPath: '/' });
+    expect(v4.body.recorded).toBe(true);
+    // Ignored inputs: no attribution, missing/invalid visitor id, junk-only ref.
+    expect((await visit('visitor-eeee-5555', { landingPath: '/' })).body.recorded).toBe(false);
+    expect((await visit('x', { ref: 'instagram' })).body.recorded).toBe(false);
+    expect((await visit('visitor-ffff-6666', { ref: '<bad>' })).body.recorded).toBe(false);
+
+    const ReferralVisit = mongoose.model('ReferralVisit');
+    expect(await ReferralVisit.countDocuments({})).toBe(4);
+    const receiptVisit = await ReferralVisit.findOne({ visitorId: 'visitor-aaaa-1111' }).lean();
+    expect(receiptVisit).toMatchObject({
+      kind: 'receipt',
+      ref: slug,
+      touchKey: `refbiz:${ownerDoc._id}`,
+      referrerBusinessName: 'Chinedu & Sons Building Materials',
+    });
+    expect(receiptVisit.visitorId).toBe('visitor-aaaa-1111');
+    expect(receiptVisit.ip).toBeUndefined(); // no IP / user agent stored on visits
+
+    // A business whose receipt footer got clicks but no signups yet appears with 0 signups.
+    const visitOnlyId = new mongoose.Types.ObjectId();
+    await ReferralVisit.create({
+      visitorId: 'visitor-gggg-7777',
+      touchKey: `refbiz:${visitOnlyId}`,
+      day: '2026-12-30',
+      kind: 'receipt',
+      ref: 'VisitOnlySlug',
+      referrerUserId: visitOnlyId,
+      referrerBusinessName: 'Visit Only Shop',
+    });
+
+    // 6) Admin reporting: overview rollup + per-user attribution on list and detail.
+    const prevAdmins = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = `${prevAdmins || ''},acquisition-admin@example.com`;
+    let admin;
+    try {
+      admin = await registerAndVerify({ email: 'acquisition-admin@example.com', fullName: 'Acquisition Admin' });
+    } finally {
+      process.env.ADMIN_EMAILS = prevAdmins;
+    }
+    expect(admin.user.isAdmin).toBe(true);
+
+    const overview = await api().get('/api/v1/admin/overview').set(auth(admin.token));
+    expect(overview.status).toBe(200);
+    const acq = overview.body.acquisition;
+    expect(acq.receiptReferrals).toBeGreaterThanOrEqual(1);
+    expect(acq.campaignReferrals).toBeGreaterThanOrEqual(1);
+    expect(acq.attributed).toBeGreaterThanOrEqual(4); // receipt + campaign + UTM-only + sanitised UTM
+    expect(acq.paying).toBe(0);
+    expect(acq.visits).toBe(5); // 2 receipt + 1 campaign + 1 UTM-only + 1 visit-only referrer
+    expect(acq.visits30d).toBe(5);
+    const topReferrer = acq.topReferrers.find((r) => r.userId === String(ownerDoc._id));
+    expect(topReferrer).toBeTruthy();
+    expect(topReferrer.businessName).toBe('Chinedu & Sons Building Materials');
+    expect(topReferrer).toMatchObject({ visits: 2, signups: 1, verified: 1, paying: 0 });
+    const visitOnly = acq.topReferrers.find((r) => r.userId === String(visitOnlyId));
+    expect(visitOnly).toMatchObject({ businessName: 'Visit Only Shop', visits: 1, signups: 0, verified: 0, paying: 0 });
+    expect(acq.topCampaigns.find((c) => c.ref === 'instagram-bio')).toMatchObject({ visits: 1, signups: 1, verified: 0, paying: 0 });
+    // docC + docD sign up under utm_source=tiktok (2), with 1 tiktok visit; the campaign visit also carried utm_source=instagram.
+    expect(acq.topUtmSources.find((s) => s.source === 'tiktok')).toMatchObject({ visits: 1, signups: 2, verified: 0 });
+    expect(acq.topUtmSources.find((s) => s.source === 'instagram')).toMatchObject({ visits: 1, signups: 1 });
+    expect(acq.topUtmSources.find((s) => s.source === 'whatsapp')).toMatchObject({ visits: 0, signups: 1 });
+
+    const users = await api().get('/api/v1/admin/users').query({ q: 'Referred Buyer' }).set(auth(admin.token));
+    expect(users.status).toBe(200);
+    const row = users.body.items.find((u) => u.id === verA.body.user.id);
+    expect(row.acquisition.kind).toBe('receipt');
+    expect(row.acquisition.ref).toBe(slug);
+    expect(row.acquisition.referrerBusinessName).toBe('Chinedu & Sons Building Materials');
+    expect(row.acquisition.referrerUserId).toBe(String(ownerDoc._id));
+
+    const detail = await api().get(`/api/v1/admin/users/${verA.body.user.id}`).set(auth(admin.token));
+    expect(detail.status).toBe(200);
+    expect(detail.body.user.acquisition).toMatchObject({ kind: 'receipt', ref: slug, referrerSlug: slug, landingPath: '/', externalReferrer: 'tiktok.com' });
+
+    // Unattributed signups stay null on admin rows (shown as "Direct" in the admin app).
+    const fresh = await registerAndVerify();
+    const freshDetail = await api().get(`/api/v1/admin/users/${fresh.user.id}`).set(auth(admin.token));
+    expect(freshDetail.body.user.acquisition).toBeNull();
+
+    // The Angular admin app is served by the backend and its bundle talks to the backend API.
+    const adminPage = await api().get('/admin');
+    expect(adminPage.status).toBe(200);
+    expect(adminPage.text).toContain('<app-root>');
+    const mainMatch = /src="(main-[^"]+\.js)"/.exec(adminPage.text);
+    expect(mainMatch).toBeTruthy();
+    const adminJs = await api().get(`/admin/${mainMatch[1]}`);
+    expect(adminJs.status).toBe(200);
+    expect(adminJs.headers['content-type']).toMatch(/javascript/);
+  }, 90000);
+});
+
+describe('Online invoice payments (Paystack split)', () => {
+  const realFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  /** Replace global fetch with a Paystack mock; records every call (method, path, search, body, auth). */
+  function mockPaystack(handler) {
+    const calls = [];
+    globalThis.fetch = async (url, options = {}) => {
+      const u = new URL(String(url));
+      const method = String(options.method || 'GET').toUpperCase();
+      let body = null;
+      try {
+        body = options.body ? JSON.parse(options.body) : null;
+      } catch {
+        body = null;
+      }
+      const headers = options.headers || {};
+      const auth = headers.Authorization || headers.authorization || '';
+      const entry = { method, path: u.pathname, search: u.search, body, auth };
+      calls.push(entry);
+      const result = (await handler(entry)) || {};
+      const status = result.httpStatus || 200;
+      const json = result.json !== undefined ? result.json : result;
+      return { ok: status >= 200 && status < 300, status, json: async () => json };
+    };
+    return calls;
+  }
+
+  async function sendWebhook(event) {
+    const raw = JSON.stringify(event);
+    const sig = crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(raw).digest('hex');
+    return api().post('/api/v1/payments/webhook').set('Content-Type', 'application/json').set('x-paystack-signature', sig).send(raw);
+  }
+
+  it('connects a payout account, starts checkout with the plan fee, and credits the invoice from verify (idempotent)', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    // Starter plan → 1.25% online payment fee.
+    const planRes = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'starter', trialUsed: true });
+    expect(planRes.status).toBe(200);
+
+    const invRes = await createInvoice(u.token, {
+      customer: { name: 'Adeola Stores', email: 'adeola@example.com', phone: '08023456789' },
+      items: [{ description: 'Ankara fabric', quantity: 1, unitPriceMinor: 5000000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(invRes.status).toBe(201);
+    const inv = invRes.body.invoice;
+    const slug = inv.publicSlug;
+
+    // Before a payout account is connected: no Pay online button, /pay refuses clearly.
+    const before = await api().get(`/api/v1/public/invoices/${slug}`);
+    expect(before.status).toBe(200);
+    expect(before.body.invoice.canPayOnline).toBe(false);
+    const payBefore = await api().post(`/api/v1/public/invoices/${slug}/pay`);
+    expect(payBefore.status).toBe(409);
+    expect(payBefore.body.error.code).toBe('ONLINE_PAYMENT_UNAVAILABLE');
+
+    let lastInit = null;
+    const calls = mockPaystack(async ({ method, path, search, body }) => {
+      if (method === 'GET' && path === '/bank') {
+        return { status: true, data: [{ name: 'Zenith Bank', code: '057', active: true }, { name: 'Guaranty Trust Bank', code: '058', active: true }] };
+      }
+      if (method === 'GET' && path === '/bank/resolve') {
+        expect(search).toContain('account_number=0123456789');
+        expect(search).toContain('bank_code=057');
+        return { status: true, data: { account_name: 'ADEOLA FASHION LIMITED', account_number: '0123456789' } };
+      }
+      if (method === 'POST' && path === '/subaccount') {
+        return { status: true, data: { subaccount_code: 'ACCT_test123', account_name: 'ADEOLA FASHION LIMITED', percentage_charge: body.percentage_charge } };
+      }
+      if (method === 'POST' && path === '/transaction/initialize') {
+        lastInit = body;
+        return { status: true, data: { authorization_url: 'https://checkout.paystack.com/test123', reference: body.reference } };
+      }
+      if (method === 'GET' && path.startsWith('/transaction/verify/')) {
+        const ref = decodeURIComponent(path.split('/').pop());
+        return {
+          status: true,
+          data: { id: 9001, status: 'success', reference: ref, amount: lastInit.amount, currency: 'NGN', metadata: lastInit.metadata, customer: { email: 'adeola@example.com' } },
+        };
+      }
+      throw new Error(`Unexpected Paystack call: ${method} ${path}`);
+    });
+
+    // 1) Connect the payout bank account (verified + subaccount created with the current plan fee).
+    const connect = await api()
+      .put('/api/v1/business/payment-account')
+      .set(auth(u.token))
+      .send({ bankCode: '057', accountNumber: '0123456789', bankName: 'Zenith Bank' });
+    expect(connect.status).toBe(200);
+    expect(connect.body.paymentAccount).toMatchObject({
+      status: 'active',
+      provider: 'paystack',
+      subaccountCode: 'ACCT_test123',
+      bankName: 'Zenith Bank',
+      bankCode: '057',
+      accountNumber: '0123456789',
+      accountName: 'ADEOLA FASHION LIMITED',
+    });
+    expect(connect.body.configured).toBe(true);
+    expect(connect.body.feeBps).toBe(125);
+    const subCall = calls.find((c) => c.method === 'POST' && c.path === '/subaccount');
+    expect(subCall.auth).toBe(`Bearer ${process.env.PAYSTACK_SECRET_KEY}`);
+    expect(subCall.body).toMatchObject({
+      business_name: 'Chinedu & Sons Building Materials',
+      bank_code: '057',
+      account_number: '0123456789',
+      percentage_charge: 1.25,
+    });
+
+    // Owner summary + business toggle are exposed.
+    const summary = await api().get('/api/v1/business/payment-account').set(auth(u.token));
+    expect(summary.status).toBe(200);
+    expect(summary.body.paymentAccount.status).toBe('active');
+    expect(summary.body.acceptOnlinePayments).toBe(true);
+    expect(JSON.stringify(summary.body)).not.toContain(process.env.PAYSTACK_SECRET_KEY);
+
+    const banks = await api().get('/api/v1/business/payment-account/banks').set(auth(u.token));
+    expect(banks.status).toBe(200);
+    expect(banks.body.configured).toBe(true);
+    expect(banks.body.banks.map((b) => b.code).sort()).toEqual(['057', '058']);
+
+    // 2) Public invoice now offers Pay online.
+    const pub = await api().get(`/api/v1/public/invoices/${slug}`);
+    expect(pub.status).toBe(200);
+    expect(pub.body.invoice.canPayOnline).toBe(true);
+
+    // 3) Start checkout: amount = balance, fee = 1.25% flat to platform, merchant bears Paystack fee.
+    const pay = await api().post(`/api/v1/public/invoices/${slug}/pay`);
+    expect(pay.status).toBe(200);
+    expect(pay.body.authorizationUrl).toBe('https://checkout.paystack.com/test123');
+    expect(pay.body.amountMinor).toBe(5000000);
+    expect(pay.body.feeBps).toBe(125);
+    expect(pay.body.reference).toMatch(/^roip_/);
+    expect(lastInit).toMatchObject({
+      email: 'adeola@example.com',
+      amount: 5000000,
+      currency: 'NGN',
+      subaccount: 'ACCT_test123',
+      bearer: 'subaccount',
+      transaction_charge: 62500, // 1.25% of ₦50,000
+      callback_url: `http://localhost:4200/v/${slug}`,
+    });
+    expect(lastInit.metadata).toMatchObject({ purpose: 'invoice-payment', invoiceId: inv.id, userId: u.user.id, businessId: inv.businessId });
+
+    const reference = pay.body.reference;
+
+    // 4) Verify after checkout → invoice credited, converted to a receipt.
+    const verify = await api().get(`/api/v1/public/invoices/${slug}/payments/verify/${reference}`);
+    expect(verify.status).toBe(200);
+    expect(verify.body.payment.status).toBe('PAID');
+    expect(verify.body.payment.alreadyProcessed).toBe(false);
+    expect(verify.body.invoice.status).toBe('PAID');
+    expect(verify.body.invoice.documentType).toBe('RECEIPT');
+    expect(verify.body.invoice.receiptNumber).toMatch(/^RCT-\d{4,}$/);
+    expect(verify.body.invoice.canPayOnline).toBe(false);
+
+    const ownerInv = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(ownerInv.body.invoice.status).toBe('PAID');
+    expect(ownerInv.body.invoice.payments.length).toBe(1);
+    expect(ownerInv.body.invoice.payments[0]).toMatchObject({
+      type: 'payment',
+      method: 'online',
+      provider: 'paystack',
+      providerReference: reference,
+      amountMinor: 5000000,
+    });
+    const receiptNumber = ownerInv.body.invoice.receiptNumber;
+
+    // 5) Verify again (same reference) → idempotent, no double credit.
+    const verifyAgain = await api().get(`/api/v1/public/invoices/${slug}/payments/verify/${reference}`);
+    expect(verifyAgain.status).toBe(200);
+    expect(verifyAgain.body.payment.alreadyProcessed).toBe(true);
+    expect(verifyAgain.body.invoice.status).toBe('PAID');
+    const ownerAgain = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(ownerAgain.body.invoice.payments.length).toBe(1);
+    expect(ownerAgain.body.invoice.amountPaidMinor).toBe(5000000);
+    expect(ownerAgain.body.invoice.receiptNumber).toBe(receiptNumber);
+
+    // Paid invoice can no longer be paid online.
+    const payAgain = await api().post(`/api/v1/public/invoices/${slug}/pay`);
+    expect(payAgain.status).toBe(409);
+    expect(payAgain.body.error.code).toBe('INVOICE_ALREADY_PAID');
+
+    // Verify actually called Paystack's verify endpoint with the secret key.
+    const verifyCall = calls.find((c) => c.method === 'GET' && c.path === `/transaction/verify/${reference}`);
+    expect(verifyCall).toBeTruthy();
+    expect(verifyCall.auth).toBe(`Bearer ${process.env.PAYSTACK_SECRET_KEY}`);
+  });
+
+  it('settles partial/full payments from signed webhooks, ignores duplicates/mismatches, and reverses refunds', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'pro', trialUsed: true });
+    const invRes = await createInvoice(u.token, {
+      items: [{ description: 'Shoes', quantity: 4, unitPriceMinor: 1000000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(invRes.status).toBe(201);
+    const inv = invRes.body.invoice;
+    expect(inv.grandTotalMinor).toBe(4000000);
+
+    const meta = { purpose: 'invoice-payment', invoiceId: inv.id, userId: u.user.id, businessId: inv.businessId };
+
+    // Partial payment (₦15,000) → PARTIAL.
+    const partial = await sendWebhook({ event: 'charge.success', data: { id: 7001, status: 'success', reference: 'roip_wh_partial_1', amount: 1500000, currency: 'NGN', metadata: meta } });
+    expect(partial.status).toBe(200);
+    let owner = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(owner.body.invoice.status).toBe('PARTIAL');
+    expect(owner.body.invoice.amountPaidMinor).toBe(1500000);
+    expect(owner.body.invoice.balanceDueMinor).toBe(2500000);
+    expect(owner.body.invoice.payments.length).toBe(1);
+    expect(owner.body.invoice.payments[0]).toMatchObject({ method: 'online', provider: 'paystack', providerReference: 'roip_wh_partial_1' });
+
+    // Exact duplicate webhook event → ignored (event dedupe).
+    const dup = await sendWebhook({ event: 'charge.success', data: { id: 7001, status: 'success', reference: 'roip_wh_partial_1', amount: 1500000, currency: 'NGN', metadata: meta } });
+    expect(dup.status).toBe(200);
+    // Different event id, same payment reference → ignored (provider reference dedupe).
+    const dupRef = await sendWebhook({ event: 'charge.success', data: { id: 7002, status: 'success', reference: 'roip_wh_partial_1', amount: 1500000, currency: 'NGN', metadata: meta } });
+    expect(dupRef.status).toBe(200);
+    owner = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(owner.body.invoice.payments.length).toBe(1);
+    expect(owner.body.invoice.amountPaidMinor).toBe(1500000);
+
+    // Mismatched user id → not credited.
+    const wrongUser = await sendWebhook({
+      event: 'charge.success',
+      data: { id: 7003, status: 'success', reference: 'roip_wh_wrong_user', amount: 100000, currency: 'NGN', metadata: { ...meta, userId: String(new mongoose.Types.ObjectId()) } },
+    });
+    expect(wrongUser.status).toBe(200);
+    // Wrong currency → not credited.
+    const wrongCurrency = await sendWebhook({
+      event: 'charge.success',
+      data: { id: 7004, status: 'success', reference: 'roip_wh_usd', amount: 100000, currency: 'USD', metadata: meta },
+    });
+    expect(wrongCurrency.status).toBe(200);
+    owner = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(owner.body.invoice.payments.length).toBe(1);
+    expect(owner.body.invoice.balanceDueMinor).toBe(2500000);
+
+    // Remaining balance paid → PAID + receipt conversion.
+    const full = await sendWebhook({ event: 'charge.success', data: { id: 7005, status: 'success', reference: 'roip_wh_partial_2', amount: 2500000, currency: 'NGN', metadata: meta } });
+    expect(full.status).toBe(200);
+    owner = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(owner.body.invoice.status).toBe('PAID');
+    expect(owner.body.invoice.documentType).toBe('RECEIPT');
+    expect(owner.body.invoice.receiptNumber).toMatch(/^RCT-/);
+    expect(owner.body.invoice.amountPaidMinor).toBe(4000000);
+    const receiptNumber = owner.body.invoice.receiptNumber;
+
+    // Extra payment after the invoice is already paid → never over-credits.
+    const extra = await sendWebhook({ event: 'charge.success', data: { id: 7006, status: 'success', reference: 'roip_wh_extra', amount: 500000, currency: 'NGN', metadata: meta } });
+    expect(extra.status).toBe(200);
+    owner = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(owner.body.invoice.status).toBe('PAID');
+    expect(owner.body.invoice.payments.length).toBe(2);
+    expect(owner.body.invoice.amountPaidMinor).toBe(4000000);
+
+    // Refund of the first payment → reversal entry, back to PARTIAL/INVOICE.
+    const refund = await sendWebhook({ event: 'refund.processed', data: { id: 7100, transaction_reference: 'roip_wh_partial_1', status: 'processed', amount: 1500000, currency: 'NGN' } });
+    expect(refund.status).toBe(200);
+    owner = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(owner.body.invoice.status).toBe('PARTIAL');
+    expect(owner.body.invoice.documentType).toBe('INVOICE');
+    expect(owner.body.invoice.receiptNumber).toBeNull();
+    expect(owner.body.invoice.amountPaidMinor).toBe(2500000);
+    expect(owner.body.invoice.balanceDueMinor).toBe(1500000);
+    const reversal = owner.body.invoice.payments.find((p) => p.type === 'reversal');
+    expect(reversal).toBeTruthy();
+    expect(reversal.method).toBe('online');
+    expect(reversal.amountMinor).toBe(1500000);
+
+    // A second refund event for the same payment must not reverse twice.
+    const refundAgain = await sendWebhook({ event: 'refund.processed', data: { id: 7101, transaction_reference: 'roip_wh_partial_1', status: 'processed', amount: 1500000, currency: 'NGN' } });
+    expect(refundAgain.status).toBe(200);
+    owner = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+    expect(owner.body.invoice.payments.filter((p) => p.type === 'reversal').length).toBe(1);
+    expect(owner.body.invoice.amountPaidMinor).toBe(2500000);
+    expect(receiptNumber).toBeTruthy();
+  });
+
+  it('validates payout accounts, refuses unsupported currencies/small balances and blocks manual online payments', async () => {
+    // No business profile yet → clear validation error.
+    const fresh = await registerAndVerify();
+    const summary = await api().get('/api/v1/business/payment-account').set(auth(fresh.token));
+    expect(summary.status).toBe(200);
+    expect(summary.body.paymentAccount).toBeNull();
+    const noBiz = await api().put('/api/v1/business/payment-account').set(auth(fresh.token)).send({ bankCode: '057', accountNumber: '0123456789' });
+    expect(noBiz.status).toBe(422);
+    expect(noBiz.body.error.fields.business).toBeTruthy();
+
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    const badNumber = await api().put('/api/v1/business/payment-account').set(auth(u.token)).send({ bankCode: '057', accountNumber: '12345' });
+    expect(badNumber.status).toBe(422);
+    expect(badNumber.body.error.fields.accountNumber).toBeTruthy();
+
+    // Paystack cannot resolve the account → friendly 422, nothing saved.
+    mockPaystack(async ({ method, path }) => {
+      if (method === 'GET' && path === '/bank/resolve') {
+        return { httpStatus: 422, json: { status: false, message: 'Could not resolve account name. Check parameters or try again.' } };
+      }
+      throw new Error(`Unexpected Paystack call: ${method} ${path}`);
+    });
+    const badAccount = await api().put('/api/v1/business/payment-account').set(auth(u.token)).send({ bankCode: '057', accountNumber: '0123456780' });
+    expect(badAccount.status).toBe(422);
+    expect(badAccount.body.error.code).toBe('VALIDATION_ERROR');
+    expect(badAccount.body.error.fields.accountNumber).toBeTruthy();
+    const afterFail = await api().get('/api/v1/business/payment-account').set(auth(u.token));
+    expect(afterFail.body.paymentAccount).toBeNull();
+
+    // Tiny balance (< ₦100) is not payable online.
+    const small = await createInvoice(u.token, { items: [{ description: 'Pen', quantity: 1, unitPriceMinor: 5000 }], discountMinor: 0, vatRate: 0 });
+    expect(small.status).toBe(201);
+    const paySmall = await api().post(`/api/v1/public/invoices/${small.body.invoice.publicSlug}/pay`);
+    expect(paySmall.status).toBe(409);
+    expect(paySmall.body.error.code).toBe('ONLINE_PAYMENT_UNAVAILABLE');
+    expect(paySmall.body.error.message).toContain('₦100');
+
+    // Owner-recorded payments cannot use the reserved 'online' method.
+    const manualOnline = await api().post(`/api/v1/invoices/${small.body.invoice.id}/payments`).set(auth(u.token)).send({ full: true, method: 'online' });
+    expect(manualOnline.status).toBe(422);
+    expect(manualOnline.body.error.code).toBe('VALIDATION_ERROR');
+
+    // Non-NGN invoices are bank-transfer only.
+    const u2 = await registerAndVerify();
+    await setupBusiness(u2.token, { currencyCode: 'GHS' });
+    const ghs = await createInvoice(u2.token, { items: [{ description: 'Cloth', quantity: 1, unitPriceMinor: 500000 }], discountMinor: 0, vatRate: 0 });
+    expect(ghs.status).toBe(201);
+    const pubGhs = await api().get(`/api/v1/public/invoices/${ghs.body.invoice.publicSlug}`);
+    expect(pubGhs.body.invoice.canPayOnline).toBe(false);
+    const payGhs = await api().post(`/api/v1/public/invoices/${ghs.body.invoice.publicSlug}/pay`);
+    expect(payGhs.status).toBe(409);
+    expect(payGhs.body.error.code).toBe('ONLINE_PAYMENT_UNAVAILABLE');
+    expect(payGhs.body.error.message).toMatch(/Naira/i);
+  });
+
+  it('reconciles online payments in the admin API: fees, overpayment/mismatch flags and resolutions', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'pro', trialUsed: true });
+    const invRes = await createInvoice(u.token, {
+      customer: { name: 'Recon Customer', phone: '08023456789' },
+      items: [{ description: 'Generator', quantity: 1, unitPriceMinor: 2000000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(invRes.status).toBe(201);
+    const inv = invRes.body.invoice;
+    const meta = { purpose: 'invoice-payment', invoiceId: inv.id, userId: u.user.id, businessId: inv.businessId };
+
+    // Partial ₦8,000 (1% fee = ₦80) then the ₦12,000 balance (1% fee = ₦120) → PAID.
+    expect((await sendWebhook({ event: 'charge.success', data: { id: 8101, status: 'success', reference: 'roip_recon_1', amount: 800000, currency: 'NGN', metadata: meta } })).status).toBe(200);
+    expect((await sendWebhook({ event: 'charge.success', data: { id: 8102, status: 'success', reference: 'roip_recon_2', amount: 1200000, currency: 'NGN', metadata: meta } })).status).toBe(200);
+    // Extra ₦5,000 after the invoice was already paid → credited nowhere, flagged as overpayment.
+    expect((await sendWebhook({ event: 'charge.success', data: { id: 8103, status: 'success', reference: 'roip_recon_extra', amount: 500000, currency: 'NGN', metadata: meta } })).status).toBe(200);
+    // Payment whose metadata doesn't belong to this invoice → flagged as invoice_mismatch.
+    expect((await sendWebhook({ event: 'charge.success', data: { id: 8104, status: 'success', reference: 'roip_recon_mismatch', amount: 100000, currency: 'NGN', metadata: { ...meta, userId: String(new mongoose.Types.ObjectId()) } } })).status).toBe(200);
+    // Unsupported currency → flagged as invalid_payment.
+    expect((await sendWebhook({ event: 'charge.success', data: { id: 8105, status: 'success', reference: 'roip_recon_usd', amount: 100000, currency: 'USD', metadata: meta } })).status).toBe(200);
+
+    // Listing marks the invoice paid online.
+    const listed = await api().get('/api/v1/invoices').query({ q: 'Recon Customer' }).set(auth(u.token));
+    const row = listed.body.items.find((i) => i.id === inv.id);
+    expect(row.paidOnline).toBe(true);
+    expect(row.lastPaymentMethod).toBe('online');
+
+    // Use a dedicated admin account for this test (the shared admin@example.com is registered in another test).
+    const prevAdmins = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = `${prevAdmins || ''},recon-admin@example.com`;
+    let admin;
+    try {
+      admin = await registerAndVerify({ email: 'recon-admin@example.com', fullName: 'Admin Owner' });
+    } finally {
+      process.env.ADMIN_EMAILS = prevAdmins;
+    }
+    expect(admin.user.isAdmin).toBe(true);
+    const payments = await api().get('/api/v1/admin/payments').query({ method: 'online', q: 'roip_recon_' }).set(auth(admin.token));
+    expect(payments.status).toBe(200);
+    const refs = payments.body.items.map((p) => p.providerReference);
+    expect(refs).toEqual(expect.arrayContaining(['roip_recon_1', 'roip_recon_2']));
+    expect(refs).not.toContain('roip_recon_extra'); // never credited, only flagged
+    const p1 = payments.body.items.find((p) => p.providerReference === 'roip_recon_1');
+    expect(p1).toMatchObject({
+      method: 'online',
+      type: 'payment',
+      amountMinor: 800000,
+      platformFeeMinor: 8000,
+      invoiceNumber: 'INV-0001',
+      customerName: 'Recon Customer',
+      ownerName: 'Chinedu Okafor',
+    });
+    const p2 = payments.body.items.find((p) => p.providerReference === 'roip_recon_2');
+    expect(p2.platformFeeMinor).toBe(12000);
+    // Reconciliation summary covers all online payments (including earlier tests).
+    expect(payments.body.summary.paymentsCount).toBeGreaterThanOrEqual(2);
+    expect(payments.body.summary.grossMinor).toBeGreaterThanOrEqual(2000000);
+    expect(payments.body.summary.estimatedFeesMinor).toBeGreaterThanOrEqual(20000);
+    expect(payments.body.summary.openFlags).toBeGreaterThanOrEqual(3);
+
+    // Flags needing review.
+    const flags = await api().get('/api/v1/admin/payment-flags').query({ status: 'open' }).set(auth(admin.token));
+    expect(flags.status).toBe(200);
+    const byRef = new Map(flags.body.items.map((f) => [f.reference, f]));
+    expect(byRef.get('roip_recon_extra')).toMatchObject({ kind: 'overpayment', amountMinor: 500000, invoiceNumber: 'INV-0001', status: 'open' });
+    expect(byRef.get('roip_recon_mismatch')).toMatchObject({ kind: 'invoice_mismatch', status: 'open' });
+    expect(byRef.get('roip_recon_usd')).toMatchObject({ kind: 'invalid_payment', status: 'open' });
+    expect(flags.body.counts.open).toBeGreaterThanOrEqual(3);
+
+    // Resolve the overpayment as refunded → leaves the open list and is audited.
+    const extraFlag = byRef.get('roip_recon_extra');
+    const resolved = await api()
+      .post(`/api/v1/admin/payment-flags/${extraFlag.id}/resolve`)
+      .set(auth(admin.token))
+      .send({ resolution: 'refunded', note: 'Refunded in Paystack dashboard' });
+    expect(resolved.status).toBe(200);
+    expect(resolved.body.flag).toMatchObject({ status: 'resolved', resolution: 'refunded', resolvedByName: 'Admin Owner' });
+    const again = await api()
+      .post(`/api/v1/admin/payment-flags/${extraFlag.id}/resolve`)
+      .set(auth(admin.token))
+      .send({ resolution: 'ignored' });
+    expect(again.status).toBe(409);
+    const openAfter = await api().get('/api/v1/admin/payment-flags').query({ status: 'open' }).set(auth(admin.token));
+    expect(openAfter.body.items.some((f) => f.reference === 'roip_recon_extra')).toBe(false);
+    const resolvedList = await api().get('/api/v1/admin/payment-flags').query({ status: 'resolved' }).set(auth(admin.token));
+    expect(resolvedList.body.items.some((f) => f.reference === 'roip_recon_extra')).toBe(true);
+    const audit = await api().get('/api/v1/admin/audit').set(auth(admin.token));
+    expect(audit.body.items[0]).toMatchObject({ action: 'payment_flag.resolve', targetId: extraFlag.id });
+    expect(audit.body.items[0].meta).toMatchObject({ reference: 'roip_recon_extra', resolution: 'refunded' });
+  }, 60000);
 });

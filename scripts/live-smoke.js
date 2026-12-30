@@ -74,6 +74,9 @@ async function main() {
   ok(pricing.body.free.features.some((f) => /share by whatsapp, email or link/i.test(f)) && !pricing.body.free.features.some((f) => /sms/i.test(f)), 'Free features list has no SMS');
   ok(pricing.body.pro.features[0] === 'All free tier features' && pricing.body.pro.features.some((f) => /sms/i.test(f)), 'Pro features start with “All free tier features” and include SMS');
   ok(pricing.body.pro.features.some((f) => /custom logo, stamp or signature/i.test(f)), 'Pro features mention custom logo, stamp or signature image');
+  ok(Array.isArray(pricing.body.tiers) && pricing.body.tiers.map((t) => t.id).join(',') === 'free,starter,pro,business', 'pricing exposes all 4 tiers (Free, Starter, Pro, Business)');
+  ok(pricing.body.tiers.find((t) => t.id === 'starter').priceNgn === 1000 && pricing.body.tiers.find((t) => t.id === 'business').priceNgn === 7500, 'Starter ₦1,000/mo and Business ₦7,500/mo listed');
+  ok(pricing.body.trial && pricing.body.trial.days === 14 && pricing.body.trial.plan === 'pro', '14-day Pro trial advertised in pricing');
 
   /* ------------------------- 1. Register + OTP ------------------------- */
   console.log('\n1) Register a new business owner account');
@@ -226,6 +229,11 @@ async function main() {
   ok(sig.enabled === true && sig.displayName === 'Adeola Balogun' && sig.title === 'Authorised Signatory', 'invoice snapshot carries the automatic digital signature (name + title)');
   ok(sig.email === `smoke.${phone}@example.com` && sig.phone === '+2348031234567' && sig.style === 'classic' && sig.imagePlacement === 'above', 'signature shows email + phone by default with classic style');
   ok(/^DS-[0-9A-F]{8}$/.test(sig.ref || '') && !!sig.signedAt, 'signature has a signed timestamp and verification reference (DS-XXXXXXXX)');
+  const trialMe = await call('GET', '/auth/me', undefined, token);
+  ok(
+    trialMe.status === 200 && trialMe.body.user.entitlements.isTrial === true && trialMe.body.user.entitlements.effectivePlan === 'pro' && trialMe.body.user.entitlements.limits.monthlyInvoices === null,
+    'first finalized invoice auto-started the one-time 14-day Pro trial (unlimited invoices, Pro features)'
+  );
 
   const replay = await call('POST', '/invoices', invoicePayload, token);
   ok(replay.status === 200 && replay.body.invoice.id === inv.id, 'retried finalize is idempotent (no duplicate invoice)');
@@ -315,6 +323,22 @@ async function main() {
 
   /* ------------------------- 9. Free quota wall ------------------------- */
   console.log('\n9) Free monthly limit (10 finalized invoices) → upgrade → Pro');
+  // The trial auto-started on INV-0001 (step 5). End it with the dev-only helper so the Free quota wall applies.
+  const endTrial = await call(
+    'POST',
+    '/payments/dev-set-plan',
+    {
+      plan: 'free',
+      trialUsed: true,
+      trialStartedAt: new Date(Date.now() - 16 * 86400000).toISOString(),
+      trialEndsAt: new Date(Date.now() - 2 * 86400000).toISOString(),
+    },
+    token
+  );
+  ok(
+    endTrial.status === 200 && endTrial.body.user.entitlements.isTrial === false && endTrial.body.user.entitlements.effectivePlan === 'free',
+    'trial expired (dev helper) → account is back on Free with data intact'
+  );
   for (let i = 2; i <= 10; i += 1) {
     const r = await call('POST', '/invoices', { ...invoicePayload, draftKey: undefined, clientRequestId: `smoke-quota-${i}`, customer: { name: `Customer ${i}`, phone: '08023456789' }, items: [{ description: 'Ankara fabric (yard)', quantity: 1, unitPriceMinor: 350000 }], discountMinor: 0, vatRate: 0, saveCustomer: false, saveItems: false }, token);
     if (r.status !== 201) throw new Error(`Expected invoice ${i} to be created, got ${r.status}: ${JSON.stringify(r.body)}`);

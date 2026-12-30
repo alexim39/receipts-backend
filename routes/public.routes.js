@@ -5,7 +5,11 @@ const { AppError } = require('../utils/AppError');
 const { validate } = require('../middleware/validate');
 const { pricingPayload } = require('../services/plan.service');
 const { paystackConfigured } = require('../services/payment.service');
+const { resolveEntitlements } = require('../services/entitlements');
+const User = require('../models/User');
 const { getPublicState, publicInvoicePayload, claimPayment, signCustomerInvoice } = require('../services/invoice.service');
+const onlinePayments = require('../services/onlinePayment.service');
+const { recordVisit } = require('../services/visit.service');
 
 const router = express.Router();
 
@@ -27,6 +31,16 @@ router.get(
   })
 );
 
+/** Build the public payload + live plan-dependent flags (footer visibility, online pay button). */
+async function publicPayloadFor(invoice) {
+  const owner = await User.findById(invoice.userId)
+    .select('plan planRenewsAt planPeriod trialEndsAt trialStartedAt trialUsedAt')
+    .lean();
+  const showFooter = owner ? !resolveEntitlements(owner).features.hideFooter : true;
+  const canPayOnline = await onlinePayments.canPayInvoiceOnline(invoice);
+  return publicInvoicePayload(invoice, { showFooter, canPayOnline });
+}
+
 /* GET /api/v1/public/invoices/:slug */
 router.get(
   '/invoices/:slug',
@@ -38,7 +52,42 @@ router.get(
     if (state.state === 'gone') {
       throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
     }
-    res.json(publicInvoicePayload(state.invoice));
+    res.json(await publicPayloadFor(state.invoice));
+  })
+);
+
+/* POST /api/v1/public/invoices/:slug/pay — start a Paystack checkout for the outstanding balance */
+router.post(
+  '/invoices/:slug/pay',
+  asyncHandler(async (req, res) => {
+    const result = await onlinePayments.startOnlinePayment(String(req.params.slug || ''));
+    res.json(result);
+  })
+);
+
+/* GET /api/v1/public/invoices/:slug/payments/verify/:reference — confirm a checkout & update the receipt */
+router.get(
+  '/invoices/:slug/payments/verify/:reference',
+  asyncHandler(async (req, res) => {
+    const slug = String(req.params.slug || '');
+    const reference = String(req.params.reference || '');
+    const result = await onlinePayments.verifyPublicPayment(slug, reference);
+    const payment = {
+      reference: result.reference,
+      amountMinor: result.creditMinor,
+      creditedMinor: result.creditMinor,
+      status: result.invoice.status,
+      alreadyProcessed: result.replayed,
+      alreadyPaid: result.alreadyPaid,
+      ...(result.extraMinor ? { extraMinor: result.extraMinor } : {}),
+    };
+    const state = await getPublicState(slug);
+    if (state.state !== 'ok') {
+      // The link may have been revoked/deleted in the meantime; the payment was still processed.
+      res.json({ payment });
+      return;
+    }
+    res.json({ ...(await publicPayloadFor(state.invoice)), payment });
   })
 );
 
@@ -58,6 +107,19 @@ router.post(
   asyncHandler(async (req, res) => {
     const result = await signCustomerInvoice(String(req.params.slug || ''), req.body);
     res.json(result);
+  })
+);
+
+/* POST /api/v1/public/visits — anonymous first-touch visit from a ?ref= / UTM / external-referrer link.
+ * Body: { attribution: { ref?, utmSource?, utmMedium?, utmCampaign?, landingPath?, externalReferrer? }, visitorId }
+ * Best-effort analytics: always answers 200 { recorded: boolean } (deduped per visitor × touch × WAT day)
+ * and never fails a page load. No IP address, user agent or account id is stored. */
+router.post(
+  '/visits',
+  asyncHandler(async (req, res) => {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const result = await recordVisit({ attribution: body.attribution, visitorId: body.visitorId });
+    res.json({ recorded: !!result.recorded });
   })
 );
 

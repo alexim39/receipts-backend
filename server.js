@@ -3,10 +3,66 @@ const mongoose = require('mongoose');
 const { connectDB } = require('./config/db');
 const { createApp } = require('./app');
 const { startReminderJob } = require('./utils/reminderJob');
+const { smsConfigured } = require('./utils/sms');
+const { smtpConfigured } = require('./utils/emailService');
+const { paystackConfigured } = require('./services/payment.service');
+const { isCloudinaryEnabled } = require('./utils/storage');
 
 const PORT = Number(process.env.PORT || 5000);
 
+/**
+ * Boot-time configuration check.
+ * Production refuses to start without the essentials; missing optional integrations
+ * (SMS, email, Paystack, Cloudinary, admin) produce loud warnings instead of silent failures.
+ */
+function validateConfig(env = process.env) {
+  const isProduction = env.NODE_ENV === 'production';
+  const errors = [];
+  const warnings = [];
+  const has = (key) => !!String(env[key] || '').trim();
+
+  if (!has('MONGO_URI')) errors.push('MONGO_URI is required.');
+  if (!has('JWT_SECRET')) errors.push('JWT_SECRET is required.');
+  if (!has('JWT_REFRESH_SECRET')) errors.push('JWT_REFRESH_SECRET is required.');
+  if (!has('APP_BASE_URL') && !has('CLIENT_URL')) errors.push('APP_BASE_URL (or CLIENT_URL) is required.');
+
+  if (isProduction) {
+    for (const key of ['JWT_SECRET', 'JWT_REFRESH_SECRET']) {
+      if (/replace-with|change-me|dev-secret|dev-otp|example/i.test(String(env[key] || ''))) {
+        errors.push(`${key} still uses a placeholder value — set a long random secret.`);
+      }
+    }
+    if (!isCloudinaryEnabled()) {
+      errors.push('CLOUDINARY_URL is required in production — local uploads/ storage is ephemeral.');
+    }
+  }
+
+  if (!smsConfigured()) {
+    warnings.push('SMS provider not configured (BULKSMS_API_TOKEN / BULKSMS_SENDER_ID) — OTP delivery will fail in production unless email fallback is available.');
+  }
+  if (!smtpConfigured()) {
+    warnings.push('SMTP not configured — email OTP fallback, automated reminders and email sharing will not deliver in production.');
+  }
+  if (!paystackConfigured()) {
+    warnings.push('Paystack not configured — online card upgrades are disabled.');
+  }
+  if (!isCloudinaryEnabled()) {
+    warnings.push('Cloudinary not configured — images are stored on local disk (development only).');
+  }
+  if (!has('ADMIN_EMAILS') && !has('ADMIN_PHONES')) {
+    warnings.push('ADMIN_EMAILS / ADMIN_PHONES not set — the /admin console cannot be accessed.');
+  }
+  return { errors, warnings };
+}
+
 async function main() {
+  const { errors, warnings } = validateConfig();
+  for (const warning of warnings) console.warn(`[config] ${warning}`);
+  if (errors.length) {
+    for (const error of errors) console.error(`[config] ${error}`);
+    throw new Error('Invalid configuration — refusing to start.');
+  }
+
   await connectDB();
   const app = createApp();
 
@@ -16,9 +72,6 @@ async function main() {
 
   const server = app.listen(PORT, () => {
     console.log(`Receipts.online API listening on http://localhost:${PORT}`);
-    if (!process.env.JWT_SECRET || !process.env.JWT_REFRESH_SECRET) {
-      console.warn('[warn] JWT_SECRET / JWT_REFRESH_SECRET are using development defaults. Set them in .env before production.');
-    }
   });
 
   const shutdown = () => {
@@ -31,7 +84,11 @@ async function main() {
   process.on('SIGINT', shutdown);
 }
 
-main().catch((err) => {
-  console.error('Failed to start server:', err.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('Failed to start server:', err.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { validateConfig };

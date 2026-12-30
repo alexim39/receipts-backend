@@ -3,6 +3,9 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
 const User = require('../models/User');
+const Invoice = require('../models/Invoice');
+const BusinessProfile = require('../models/BusinessProfile');
+const { resolveAcquisition } = require('../utils/acquisition');
 const { validate } = require('../middleware/validate');
 const { requireAuth } = require('../middleware/auth');
 const { asyncHandler } = require('../utils/asyncHandler');
@@ -19,6 +22,20 @@ const {
 } = require('../utils/tokens');
 const { isProd } = require('../utils/constants');
 const { expireIfNeeded } = require('../services/plan.service');
+const { promoteIfConfigured } = require('../utils/admin');
+
+const channelField = z.enum(['sms', 'email']).optional();
+
+function maskEmail(email) {
+  const [local, domain] = String(email || '').split('@');
+  if (!local || !domain) return '';
+  return `${local.slice(0, 2)}***@${domain}`;
+}
+
+function channelHint(otp) {
+  if (otp.channel === 'email') return { channel: 'email' };
+  return { channel: 'sms' };
+}
 
 const router = express.Router();
 
@@ -66,16 +83,20 @@ const registerSchema = z.object({
   phone: phoneField,
   password: passwordField,
   email: optionalEmailField,
+  // Optional referral / campaign metadata (?ref=, utm_*, landing page, external referrer).
+  // Deliberately loose: attribution is sanitised by utils/acquisition.js and must never block signup.
+  attribution: z.unknown().optional(),
 });
 
 const verifyOtpSchema = z.object({ phone: phoneField, code: codeField });
 const resendOtpSchema = z.object({
   phone: phoneField,
   purpose: z.enum(['verify', 'login']).default('verify'),
+  channel: channelField,
 });
 const loginSchema = z.object({ identifier: identifierField, password: z.string().min(1, 'Enter your password') });
-const otpRequestSchema = z.object({ phone: phoneField });
-const forgotSchema = z.object({ identifier: identifierField });
+const otpRequestSchema = z.object({ phone: phoneField, channel: channelField });
+const forgotSchema = z.object({ identifier: identifierField, channel: channelField });
 const verifyResetSchema = z.object({ identifier: identifierField, code: codeField });
 const resetSchema = z.object({ resetToken: z.string().min(10, 'Invalid reset link'), password: passwordField });
 const refreshSchema = z.object({ refreshToken: z.string().min(10) });
@@ -99,7 +120,7 @@ router.post(
   '/register',
   validate({ body: registerSchema }),
   asyncHandler(async (req, res) => {
-    const { fullName, phone, password, email } = req.body;
+    const { fullName, phone, password, email, attribution } = req.body;
 
     let user = await User.findOne({ phone });
     if (user && user.phoneVerified) {
@@ -114,14 +135,23 @@ router.post(
       }
     }
 
+    const acquisition = await resolveAcquisition(attribution, { Invoice, BusinessProfile });
     const passwordHash = await bcrypt.hash(password, 12);
     if (user) {
       user.fullName = fullName;
       user.passwordHash = passwordHash;
       user.email = email || undefined;
       user.phoneVerified = false;
+      // First touch wins: keep attribution from an earlier registration attempt if present.
+      if (acquisition && !user.acquisition?.capturedAt) user.acquisition = acquisition;
     } else {
-      user = new User({ fullName, phone, passwordHash, email: email || undefined });
+      user = new User({
+        fullName,
+        phone,
+        passwordHash,
+        email: email || undefined,
+        ...(acquisition ? { acquisition } : {}),
+      });
     }
 
     let otp;
@@ -134,7 +164,13 @@ router.post(
       throw err;
     }
 
-    res.status(201).json({ requiresOtp: true, phone: user.phone, ...devOtpField(otp.devOtp) });
+    res.status(201).json({
+      requiresOtp: true,
+      phone: user.phone,
+      ...channelHint(otp),
+      ...(otp.channel === 'email' ? { emailHint: maskEmail(user.email) } : {}),
+      ...devOtpField(otp.devOtp),
+    });
   })
 );
 
@@ -150,6 +186,7 @@ router.post(
     await verifyOtp(user, code, 'verify');
     user.phoneVerified = true;
     await user.save();
+    await promoteIfConfigured(user);
 
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });
@@ -166,8 +203,14 @@ router.post(
     if (!user) {
       throw new AppError(404, 'PHONE_NOT_REGISTERED', 'No account uses this phone number yet. Please create one.');
     }
-    const otp = await issueOtp(user, purpose);
-    res.json({ sent: true, phone: user.phone, ...devOtpField(otp.devOtp) });
+    const otp = await issueOtp(user, purpose, { channel: req.body.channel });
+    res.json({
+      sent: true,
+      phone: user.phone,
+      ...channelHint(otp),
+      ...(otp.channel === 'email' ? { emailHint: maskEmail(user.email) } : {}),
+      ...devOtpField(otp.devOtp),
+    });
   })
 );
 
@@ -200,6 +243,7 @@ router.post(
     }
 
     await expireIfNeeded(user);
+    await promoteIfConfigured(user);
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });
   })
@@ -215,8 +259,14 @@ router.post(
     if (!user) {
       throw new AppError(404, 'PHONE_NOT_REGISTERED', 'No account uses this phone number yet. Please create one.');
     }
-    const otp = await issueOtp(user, 'login');
-    res.json({ sent: true, phoneHint: maskPhone(user.phone), ...devOtpField(otp.devOtp) });
+    const otp = await issueOtp(user, 'login', { channel: req.body.channel });
+    res.json({
+      sent: true,
+      phoneHint: maskPhone(user.phone),
+      ...channelHint(otp),
+      ...(otp.channel === 'email' ? { emailHint: maskEmail(user.email) } : {}),
+      ...devOtpField(otp.devOtp),
+    });
   })
 );
 
@@ -233,6 +283,7 @@ router.post(
     user.phoneVerified = true;
     await user.save();
     await expireIfNeeded(user);
+    await promoteIfConfigured(user);
 
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });
@@ -248,8 +299,16 @@ router.post(
     if (!user) {
       throw new AppError(404, 'ACCOUNT_NOT_FOUND', "We couldn't find an account with that phone number or email.");
     }
-    const otp = await issueOtp(user, 'reset');
-    res.json({ sent: true, phoneHint: maskPhone(user.phone), ...devOtpField(otp.devOtp) });
+    // If they entered an email address, send the code by email by default; otherwise SMS.
+    const defaultChannel = String(req.body.identifier || '').includes('@') && user.email ? 'email' : 'sms';
+    const otp = await issueOtp(user, 'reset', { channel: req.body.channel || defaultChannel });
+    res.json({
+      sent: true,
+      phoneHint: maskPhone(user.phone),
+      ...channelHint(otp),
+      ...(otp.channel === 'email' ? { emailHint: maskEmail(user.email) } : {}),
+      ...devOtpField(otp.devOtp),
+    });
   })
 );
 

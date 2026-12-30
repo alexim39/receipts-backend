@@ -8,6 +8,11 @@ import words from '../utils/words.js';
 import phone from '../utils/phone.js';
 import dates from '../utils/dates.js';
 import og from '../utils/ogMeta.js';
+import sms from '../utils/sms.js';
+import entitlements from '../services/entitlements.js';
+import constants from '../utils/constants.js';
+import notifications from '../services/notification.service.js';
+import acquisition from '../utils/acquisition.js';
 
 const { computeTotals, summarizePayments, formatMoney } = money;
 const { amountToWords } = words;
@@ -220,5 +225,446 @@ describe('media storage (Cloudinary + local fallback)', () => {
       else process.env.UPLOAD_DIR = prevDir;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('BulkSMSNigeria SMS adapter', () => {
+  const KEYS = [
+    'BULKSMS_API_TOKEN',
+    'BULKSMS_SENDER_ID',
+    'BULKSMS_OTP_GATEWAY',
+    'BULKSMS_OTP_FALLBACK_GATEWAY',
+    'BULKSMS_REMINDER_GATEWAY',
+    'BULKSMS_SANDBOX',
+    'BULKSMS_API_URL',
+    'SMS_HTTP_URL',
+    'NODE_ENV',
+  ];
+
+  function withSmsEnv(overrides = {}) {
+    const prev = {};
+    for (const k of KEYS) prev[k] = process.env[k];
+    process.env.BULKSMS_API_TOKEN = overrides.token !== undefined ? overrides.token : 'test-token';
+    process.env.BULKSMS_SENDER_ID = overrides.sender !== undefined ? overrides.sender : 'ASYNC';
+    process.env.BULKSMS_OTP_GATEWAY = 'otp';
+    process.env.BULKSMS_OTP_FALLBACK_GATEWAY = 'direct-refund';
+    process.env.BULKSMS_REMINDER_GATEWAY = 'direct-refund';
+    process.env.BULKSMS_SANDBOX = overrides.sandbox || 'false';
+    process.env.NODE_ENV = overrides.nodeEnv || 'test';
+    delete process.env.BULKSMS_API_URL;
+    delete process.env.SMS_HTTP_URL;
+    return () => {
+      for (const k of KEYS) {
+        if (prev[k] === undefined) delete process.env[k];
+        else process.env[k] = prev[k];
+      }
+    };
+  }
+
+  function fakeResponse(status, json) {
+    return { ok: status >= 200 && status < 300, status, text: async () => (json === undefined ? '' : JSON.stringify(json)) };
+  }
+
+  it('posts the documented v2 payload with bearer auth and parses the success response', async () => {
+    const restoreEnv = withSmsEnv();
+    const prevFetch = globalThis.fetch;
+    let captured = null;
+    globalThis.fetch = async (url, options) => {
+      captured = { url, options };
+      return fakeResponse(200, {
+        status: 'success',
+        code: 'BSNG-0000',
+        data: { message_id: 'msg-1', cost: 6.49, gateway_used: 'otp' },
+      });
+    };
+    try {
+      const res = await sms.sendSms('+2348031234567', '123456 is your Receipts.online code', { kind: 'otp' });
+      expect(captured.url).toBe('https://www.bulksmsnigeria.com/api/v2/sms');
+      expect(captured.options.method).toBe('POST');
+      expect(captured.options.headers.Authorization).toBe('Bearer test-token');
+      expect(captured.options.headers['Content-Type']).toBe('application/json');
+      expect(captured.options.headers.Accept).toBe('application/json');
+      const body = JSON.parse(captured.options.body);
+      expect(body).toMatchObject({ from: 'ASYNC', to: '2348031234567', gateway: 'otp', unicode: false });
+      expect(body.body).toContain('123456');
+      expect(res).toMatchObject({ provider: 'bulksms', dev: false, messageId: 'msg-1', gatewayUsed: 'otp' });
+    } finally {
+      restoreEnv();
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('uses the direct-refund gateway for reminders and the otp gateway for codes', async () => {
+    const restoreEnv = withSmsEnv();
+    try {
+      expect(sms.gatewayFor('otp')).toBe('otp');
+      expect(sms.gatewayFor('reminder')).toBe('direct-refund');
+      expect(sms.gatewayFor('notification')).toBe('direct-refund');
+    } finally {
+      restoreEnv();
+    }
+  });
+
+  it('retries once on direct-refund when an OTP recipient is skipped on the otp route', async () => {
+    const restoreEnv = withSmsEnv();
+    const prevFetch = globalThis.fetch;
+    const gateways = [];
+    globalThis.fetch = async (url, options) => {
+      const body = JSON.parse(options.body);
+      gateways.push(body.gateway);
+      if (body.gateway === 'otp') {
+        return fakeResponse(200, {
+          status: 'success',
+          code: 'BSNG-0000',
+          data: { message_id: 'msg-skip', gateway_used: 'otp', skipped_recipients: ['2348031234567'] },
+        });
+      }
+      return fakeResponse(200, { status: 'success', code: 'BSNG-0000', data: { message_id: 'msg-2', gateway_used: 'direct-refund' } });
+    };
+    try {
+      const res = await sms.sendSms('08031234567', 'code 654321', { kind: 'otp' });
+      expect(gateways).toEqual(['otp', 'direct-refund']);
+      expect(res.messageId).toBe('msg-2');
+      expect(res.gatewayUsed).toBe('direct-refund');
+    } finally {
+      restoreEnv();
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('surfaces provider errors without pointless retries (BSNG-2013 wrong route)', async () => {
+    const restoreEnv = withSmsEnv();
+    const prevFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return fakeResponse(422, { status: 'error', code: 'BSNG-2013', message: 'OTPs must use the transactional route' });
+    };
+    try {
+      await expect(sms.sendSms('08031234567', 'code', { kind: 'otp' })).rejects.toMatchObject({
+        name: 'SmsError',
+        providerCode: 'BSNG-2013',
+        httpStatus: 422,
+      });
+      expect(calls).toBe(1);
+    } finally {
+      restoreEnv();
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('reports network failures as SmsError', async () => {
+    const restoreEnv = withSmsEnv();
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error('fetch failed');
+    };
+    try {
+      await expect(sms.sendSms('08031234567', 'code', { kind: 'otp' })).rejects.toMatchObject({
+        name: 'SmsError',
+        code: 'SMS_NETWORK',
+      });
+    } finally {
+      restoreEnv();
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  it('falls back to the dev console when unconfigured outside production, and fails hard in production', async () => {
+    const restoreDev = withSmsEnv({ token: '' });
+    try {
+      const res = await sms.sendSms('08031234567', 'code 111111', { kind: 'otp' });
+      expect(res).toMatchObject({ provider: 'console', dev: true });
+      expect(sms.smsStatus()).toMatchObject({ provider: 'console', configured: false, senderId: 'ASYNC' });
+    } finally {
+      restoreDev();
+    }
+
+    const restoreProd = withSmsEnv({ token: '', nodeEnv: 'production' });
+    try {
+      await expect(sms.sendSms('08031234567', 'code 111111', { kind: 'otp' })).rejects.toMatchObject({
+        code: 'SMS_NOT_CONFIGURED',
+      });
+    } finally {
+      restoreProd();
+    }
+  });
+});
+
+describe('Plan entitlements, tiers & trial', () => {
+  const DAY = 86400000;
+
+  it('resolves active trials to Pro entitlements and falls back to Free when expired', () => {
+    const now = new Date('2026-12-30T12:00:00Z');
+    const trialUser = { plan: 'free', trialUsedAt: true, trialStartedAt: new Date(now.getTime() - DAY), trialEndsAt: new Date(now.getTime() + 13 * DAY) };
+    const ent = entitlements.resolveEntitlements(trialUser, now);
+    expect(ent.isTrial).toBe(true);
+    expect(ent.effectivePlan).toBe('pro');
+    expect(ent.isPro).toBe(true);
+    expect(ent.limits.monthlyInvoices).toBeNull();
+    expect(ent.features).toMatchObject({ customBranding: true, smsSharing: true, automatedReminders: true, hideFooter: true });
+    expect(ent.trial.daysLeft).toBe(13);
+    expect(ent.trial.available).toBe(false);
+
+    const expired = entitlements.resolveEntitlements({ ...trialUser, trialEndsAt: new Date(now.getTime() - 1000) }, now);
+    expect(expired.isTrial).toBe(false);
+    expect(expired.effectivePlan).toBe('free');
+    expect(expired.limits.monthlyInvoices).toBe(10);
+    expect(expired.features.customBranding).toBe(false);
+    expect(expired.features.hideFooter).toBe(false);
+    expect(expired.trial.available).toBe(false);
+  });
+
+  it('distinguishes Starter, Pro and Business features and keeps legacy Pro accounts active', () => {
+    const now = new Date('2026-12-30T12:00:00Z');
+    const future = new Date(now.getTime() + 10 * DAY);
+
+    const legacyPro = entitlements.resolveEntitlements({ plan: 'pro', planRenewsAt: null }, now);
+    expect(legacyPro.isPaid).toBe(true);
+    expect(legacyPro.effectivePlan).toBe('pro');
+
+    const starter = entitlements.resolveEntitlements({ plan: 'starter', planRenewsAt: future }, now);
+    expect(starter.effectivePlan).toBe('starter');
+    expect(starter.isPro).toBe(false);
+    expect(starter.limits.monthlyInvoices).toBe(50);
+    expect(starter.features).toMatchObject({ smsSharing: true, automatedReminders: true, customBranding: false, hideFooter: false, csvExport: false });
+    expect(starter.limits.reminderSmsPerMonth).toBe(30);
+
+    const pro = entitlements.resolveEntitlements({ plan: 'pro', planRenewsAt: future }, now);
+    expect(pro.isPro).toBe(true);
+    expect(pro.limits.monthlyInvoices).toBeNull();
+    expect(pro.features).toMatchObject({ customBranding: true, hideFooter: true, csvExport: false, onlineFeeBps: 100 });
+    expect(pro.limits.reminderSmsPerMonth).toBe(100);
+
+    const business = entitlements.resolveEntitlements({ plan: 'business', planRenewsAt: future }, now);
+    expect(business.features).toMatchObject({ customBranding: true, hideFooter: true, csvExport: true, onlineFeeBps: 75 });
+    expect(business.limits.reminderSmsPerMonth).toBe(300);
+
+    // An expired paid plan resolves to Free even before the daily job persists the downgrade.
+    const lapsed = entitlements.resolveEntitlements({ plan: 'pro', planRenewsAt: new Date(now.getTime() - 1000) }, now);
+    expect(lapsed.isPaid).toBe(false);
+    expect(lapsed.effectivePlan).toBe('free');
+  });
+
+  it('caps trial reminder SMS at the fair-use allowance', () => {
+    const now = new Date('2026-12-30T12:00:00Z');
+    const trial = entitlements.resolveEntitlements({ plan: 'free', trialEndsAt: new Date(now.getTime() + 5 * DAY) }, now);
+    expect(trial.limits.reminderSmsPerMonth).toBe(20);
+  });
+
+  it('prices monthly and annual plans in whole Naira and minor units', () => {
+    expect(entitlements.tierPriceNgn('starter', 'monthly')).toBe(1000);
+    expect(entitlements.tierPriceNgn('starter', 'annual')).toBe(10000);
+    expect(entitlements.tierPriceMinor('starter', 'annual')).toBe(1000000);
+    expect(entitlements.tierPriceNgn('pro', 'monthly')).toBe(2500);
+    expect(entitlements.tierPriceNgn('pro', 'annual')).toBe(25000);
+    expect(entitlements.tierPriceMinor('pro', 'monthly')).toBe(250000);
+    expect(entitlements.tierPriceNgn('business', 'monthly')).toBe(7500);
+    expect(entitlements.tierPriceNgn('business', 'annual')).toBe(75000);
+    expect(entitlements.tierPeriodDays('pro', 'annual')).toBe(365);
+    expect(entitlements.allPublicTiers().map((t) => t.id)).toEqual(['free', 'starter', 'pro', 'business']);
+  });
+});
+
+describe('owner payment notification emails', () => {
+  const paidInvoice = {
+    invoiceNumber: 'INV-0007',
+    receiptNumber: 'RCT-0003',
+    documentType: 'RECEIPT',
+    status: 'PAID',
+    grandTotalMinor: 5000000,
+    amountPaidMinor: 5000000,
+    balanceDueMinor: 0,
+    customer: { name: 'Adeola Stores' },
+    publicSlug: 'slug123',
+    businessSnapshot: { businessName: 'Chinedu & Sons', currencyCode: 'NGN', email: 'owner@example.com' },
+  };
+
+  it('builds the "payment received" email with amount, method, reference and receipt link', () => {
+    const content = notifications.ownerPaymentEmailContent(paidInvoice, {
+      amountMinor: 5000000,
+      method: 'online',
+      reference: 'roip_abc123',
+    });
+    expect(content.subject).toContain('Payment received');
+    expect(content.subject).toContain('50,000.00');
+    expect(content.subject).toContain('RCT-0003');
+    expect(content.text).toContain('Adeola Stores');
+    expect(content.text).toContain('Online (Paystack)');
+    expect(content.text).toContain('roip_abc123');
+    expect(content.text).toContain('/v/slug123');
+    expect(content.text).toContain('fully paid');
+    expect(content.html).toContain('Chinedu &amp; Sons');
+    expect(content.html).toContain('/dashboard');
+  });
+
+  it('builds the customer-claim email with the outstanding balance and dashboard link', () => {
+    const partial = {
+      ...paidInvoice,
+      documentType: 'INVOICE',
+      receiptNumber: null,
+      status: 'PARTIAL',
+      balanceDueMinor: 2000000,
+    };
+    const content = notifications.ownerClaimEmailContent(partial);
+    expect(content.subject).toContain('Adeola Stores');
+    expect(content.subject).toContain("says they've sent payment");
+    expect(content.subject).toContain('INV-0007');
+    expect(content.text).toContain('20,000.00');
+    expect(content.text).toContain('/v/slug123');
+    expect(content.text).toContain('/dashboard');
+    expect(content.html).toContain('Chinedu &amp; Sons');
+  });
+});
+
+describe('public base URL', () => {
+  it('prefers APP_BASE_URL over CLIENT_URL for links and OG tags', () => {
+    const prevApp = process.env.APP_BASE_URL;
+    const prevClient = process.env.CLIENT_URL;
+    try {
+      process.env.APP_BASE_URL = 'https://receipts.online/';
+      process.env.CLIENT_URL = 'http://localhost:4200';
+      expect(constants.clientUrl()).toBe('https://receipts.online');
+      const meta = buildInvoiceOgMeta({
+        documentType: 'INVOICE',
+        invoiceNumber: 'INV-0009',
+        status: 'UNPAID',
+        grandTotalMinor: 1000,
+        balanceDueMinor: 1000,
+        publicSlug: 'slug123456',
+        businessSnapshot: { businessName: 'Shop', currencyCode: 'NGN' },
+      });
+      expect(meta.url).toBe('https://receipts.online/v/slug123456');
+    } finally {
+      if (prevApp === undefined) delete process.env.APP_BASE_URL;
+      else process.env.APP_BASE_URL = prevApp;
+      if (prevClient === undefined) delete process.env.CLIENT_URL;
+      else process.env.CLIENT_URL = prevClient;
+    }
+  });
+});
+
+describe('signup attribution helpers (referral / campaign ?ref=)', () => {
+  const { sanitizeRef, sanitizePath, sanitizeHost, normalizeAttribution, resolveAcquisition, visitTouchKey } = acquisition;
+
+  it('sanitizes ref codes, UTM fields, landing paths and external referrer hosts', () => {
+    expect(sanitizeRef('V1StGXR8_Z')).toBe('V1StGXR8_Z'); // nanoid slug (case preserved)
+    expect(sanitizeRef('instagram-bio')).toBe('instagram-bio');
+    expect(sanitizeRef('-leading-dash')).toBe('-leading-dash');
+    expect(sanitizeRef('  <script>alert(1)</script> ')).toBe('');
+    expect(sanitizeRef('two words')).toBe('');
+    expect(sanitizeRef('a'.repeat(80))).toBe('a'.repeat(64));
+
+    expect(sanitizePath('/auth?mode=register#x')).toBe('/auth');
+    expect(sanitizePath('settings/mirror')).toBe('/settings/mirror');
+    expect(sanitizePath('//evil.example')).toBe('');
+    expect(sanitizePath('')).toBe('');
+
+    expect(sanitizeHost('https://www.TikTok.com/@shop')).toBe('tiktok.com');
+    expect(sanitizeHost('instagram.com')).toBe('instagram.com');
+    expect(sanitizeHost('not a host')).toBe('');
+    expect(sanitizeHost('javascript:alert(1)')).toBe('');
+  });
+
+  it('returns null when nothing meaningful was captured and normalizes what remains', () => {
+    expect(normalizeAttribution(undefined)).toBeNull();
+    expect(normalizeAttribution('junk')).toBeNull();
+    expect(normalizeAttribution({ landingPath: '/' })).toBeNull(); // a path alone is not attribution
+    expect(normalizeAttribution({ ref: '<bad>', landingPath: '/' })).toBeNull();
+    expect(normalizeAttribution({ ref: 'Ada01', utmSource: '  Instagram ', utmMedium: 'Bio', utmCampaign: 'Launch', landingPath: '/?ref=Ada01' })).toEqual({
+      ref: 'Ada01',
+      utmSource: 'instagram',
+      utmMedium: 'bio',
+      utmCampaign: 'launch',
+      landingPath: '/',
+      externalReferrer: '',
+    });
+  });
+
+  it('resolves receipt slugs to the referring business and keeps other refs as campaign codes', async () => {
+    const ownerId = '64b000000000000000000001';
+    const bizId = '64b000000000000000000002';
+    const match = {};
+
+    const fakeInvoice = {
+      select() {
+        return this;
+      },
+      lean() {
+        return Promise.resolve({ userId: ownerId, businessId: bizId, businessSnapshot: { businessName: 'Snapshot Name' } });
+      },
+    };
+    const fakeBiz = {
+      select() {
+        return this;
+      },
+      lean() {
+        return Promise.resolve({ businessName: 'Chinedu & Sons Building Materials' });
+      },
+    };
+    const hitModels = {
+      Invoice: {
+        findOne: (query) => {
+          Object.assign(match, query);
+          return fakeInvoice;
+        },
+      },
+      BusinessProfile: { findById: (id) => (expect(id).toBe(bizId), fakeBiz) },
+    };
+
+    const receipt = await resolveAcquisition({ ref: 'V1StGXR8_Z', utmSource: 'WhatsApp', landingPath: '/?ref=V1StGXR8_Z' }, hitModels);
+    expect(match).toEqual({ publicSlug: 'V1StGXR8_Z', isDraft: false });
+    expect(receipt).toMatchObject({
+      kind: 'receipt',
+      ref: 'V1StGXR8_Z',
+      referrerUserId: ownerId,
+      referrerBusinessId: bizId,
+      referrerBusinessName: 'Chinedu & Sons Building Materials',
+      referrerSlug: 'V1StGXR8_Z',
+      utmSource: 'whatsapp',
+      landingPath: '/',
+    });
+    expect(receipt.capturedAt).toBeInstanceOf(Date);
+
+    const missModels = {
+      Invoice: {
+        findOne: () => ({
+          select() {
+            return this;
+          },
+          lean: () => Promise.resolve(null),
+        }),
+      },
+    };
+    const campaign = await resolveAcquisition({ ref: 'Instagram-Bio', landingPath: '/' }, missModels);
+    expect(campaign).toMatchObject({
+      kind: 'campaign',
+      ref: 'instagram-bio',
+      referrerUserId: null,
+      referrerBusinessId: null,
+      referrerBusinessName: '',
+      referrerSlug: '',
+    });
+
+    const utmOnly = await resolveAcquisition({ utmSource: 'TikTok', utmCampaign: 'Launch', externalReferrer: 'https://www.tiktok.com/@x' }, missModels);
+    expect(utmOnly).toMatchObject({
+      kind: 'none',
+      ref: '',
+      utmSource: 'tiktok',
+      utmCampaign: 'launch',
+      externalReferrer: 'tiktok.com',
+    });
+  });
+
+  it('builds a stable visit dedupe bucket per referrer / campaign / UTM source / external host', () => {
+    const ownerId = '64b000000000000000000001';
+    expect(visitTouchKey({ kind: 'receipt', ref: 'V1StGXR8_Z', referrerUserId: ownerId, utmSource: 'whatsapp' })).toBe(`refbiz:${ownerId}`);
+    expect(visitTouchKey({ kind: 'campaign', ref: 'instagram-bio', utmSource: 'instagram' })).toBe('campaign:instagram-bio');
+    expect(visitTouchKey({ kind: 'none', ref: '', utmSource: 'tiktok', utmMedium: 'bio', utmCampaign: 'launch' })).toBe('utm:tiktok|bio|launch');
+    expect(visitTouchKey({ kind: 'none', ref: '', externalReferrer: 'tiktok.com' })).toBe('web:tiktok.com');
+    expect(visitTouchKey({ kind: 'none', ref: '' })).toBe('');
+    expect(visitTouchKey(null)).toBe('');
+    // All buckets stay within the ReferralVisit.touchKey maxlength (220).
+    expect(visitTouchKey({ kind: 'campaign', ref: 'a'.repeat(64), utmSource: 'x'.repeat(80), utmMedium: 'y'.repeat(80), utmCampaign: 'z'.repeat(80) }).length).toBeLessThanOrEqual(220);
   });
 });

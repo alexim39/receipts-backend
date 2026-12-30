@@ -9,6 +9,8 @@ const { AppError } = require('../utils/AppError');
 const { normalizePhone } = require('../utils/phone');
 const { businessJson, buildSignatureSnapshot } = require('../utils/signature');
 const { uploadBusinessImage, cleanupReplacedMedia } = require('../utils/storage');
+const { canUse } = require('../services/entitlements');
+const onlinePayments = require('../services/onlinePayment.service');
 const {
   CURRENCY_CODES,
   LAYOUT_STYLES,
@@ -114,6 +116,17 @@ const businessSchema = z.object({
     .optional(),
   onboardingCompleted: z.boolean().optional(),
   signatureConfig: signatureSchema.optional(),
+  automatedReminders: z.boolean().optional(),
+  onlinePaymentsEnabled: z.boolean().optional(),
+});
+
+const paymentAccountSchema = z.object({
+  bankCode: z.string().trim().min(1, 'Choose your bank').max(12, 'Choose your bank'),
+  accountNumber: z
+    .string()
+    .trim()
+    .regex(/^\d{10}$/, 'Enter a valid 10-digit account number like 0123456789'),
+  bankName: z.string().trim().max(120).optional().default(''),
 });
 
 const mediaSchema = z.object({
@@ -176,21 +189,21 @@ router.put(
     const body = req.body;
     let business = await BusinessProfile.findOne({ userId: req.user._id });
 
-    // Pro gating: adding/changing a custom logo or stamp/signature on the free plan is rejected.
+    // Pro gating: adding/changing a custom logo or stamp/signature on non-Pro plans is rejected.
     // Existing Pro uploads are preserved unchanged if the account later downgrades.
-    if (req.user.plan !== 'pro') {
+    if (!canUse(req.user, 'customBranding')) {
       const existingLogo = business ? business.logoUrl || null : null;
       const incomingLogo = body.logoUrl !== undefined ? body.logoUrl : existingLogo;
       if (incomingLogo && incomingLogo !== existingLogo) {
-        throw new AppError(403, 'PRO_FEATURE', 'Custom logo is a Pro feature. Upgrade to add yours.', {
-          meta: { feature: 'logo' },
+        throw new AppError(403, 'PRO_FEATURE', 'Custom logo is a Pro feature. Upgrade to Pro to add yours.', {
+          meta: { feature: 'logo', requiredPlan: 'pro' },
         });
       }
       const existingStamp = business ? business.stampOrSignatureUrl || null : null;
       const incomingStamp = body.stampOrSignatureUrl !== undefined ? body.stampOrSignatureUrl : existingStamp;
       if (incomingStamp && incomingStamp !== existingStamp) {
-        throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to add yours.', {
-          meta: { feature: 'stamp' },
+        throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to Pro to add yours.', {
+          meta: { feature: 'stamp', requiredPlan: 'pro' },
         });
       }
     }
@@ -221,6 +234,8 @@ router.put(
     if (body.stampOrSignatureUrl !== undefined) data.stampOrSignatureUrl = body.stampOrSignatureUrl;
     if (body.savedItems !== undefined) data.savedItems = body.savedItems;
     if (body.savedCustomers !== undefined) data.savedCustomers = savedCustomers;
+    if (body.automatedReminders !== undefined) data.automatedReminders = !!body.automatedReminders;
+    if (body.onlinePaymentsEnabled !== undefined) data.onlinePaymentsEnabled = !!body.onlinePaymentsEnabled;
     const oldLogo = business ? business.logoUrl || null : null;
     const oldStamp = business ? business.stampOrSignatureUrl || null : null;
     const oldSigRaw = business && business.signatureConfig ? business.signatureConfig : null;
@@ -320,12 +335,12 @@ router.post(
       });
     }
 
-    if (req.user.plan !== 'pro') {
+    if (!canUse(req.user, 'customBranding')) {
       const message =
         kind === 'logo'
-          ? 'Custom logo is a Pro feature. Upgrade to add yours.'
-          : 'Custom stamp or signature is a Pro feature. Upgrade to add yours.';
-      throw new AppError(403, 'PRO_FEATURE', message, { meta: { feature: kind } });
+          ? 'Custom logo is a Pro feature. Upgrade to Pro to add yours.'
+          : 'Custom stamp or signature is a Pro feature. Upgrade to Pro to add yours.';
+      throw new AppError(403, 'PRO_FEATURE', message, { meta: { feature: kind, requiredPlan: 'pro' } });
     }
 
     const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl).trim());
@@ -406,6 +421,47 @@ router.delete(
     // Existing invoices stop showing the removed image too.
     await Invoice.updateMany({ businessId: business._id, isDraft: false }, { $set: { [`businessSnapshot.${field}`]: null } });
     res.json({ business: businessJson(req.user, business) });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* Online payments — payout (settlement) account management            */
+/* ------------------------------------------------------------------ */
+
+/* GET /api/v1/business/payment-account */
+router.get(
+  '/payment-account',
+  asyncHandler(async (req, res) => {
+    res.json(await onlinePayments.getPaymentAccountSummary(req.user));
+  })
+);
+
+/* GET /api/v1/business/payment-account/banks — Nigerian banks for the payout account form */
+router.get(
+  '/payment-account/banks',
+  asyncHandler(async (req, res) => {
+    res.json(await onlinePayments.listBankOptions());
+  })
+);
+
+/* PUT /api/v1/business/payment-account — verify the bank account & connect it for online payments */
+router.put(
+  '/payment-account',
+  validate({ body: paymentAccountSchema }),
+  asyncHandler(async (req, res) => {
+    const paymentAccount = await onlinePayments.connectPaymentAccount(req.user, req.body);
+    const summary = await onlinePayments.getPaymentAccountSummary(req.user);
+    res.json({ ...summary, paymentAccount });
+  })
+);
+
+/* DELETE /api/v1/business/payment-account — stop online payments (account is kept for re-connecting) */
+router.delete(
+  '/payment-account',
+  asyncHandler(async (req, res) => {
+    const paymentAccount = await onlinePayments.disconnectPaymentAccount(req.user);
+    const summary = await onlinePayments.getPaymentAccountSummary(req.user);
+    res.json({ ...summary, paymentAccount });
   })
 );
 

@@ -13,6 +13,8 @@
     "backfill:signatures": "node scripts/backfill-signatures.js",
     "backfill:branding": "node scripts/backfill-branding.js",
     "make-pro": "node scripts/make-pro.js",
+    "make-admin": "node scripts/make-admin.js",
+    "sms:check": "node scripts/sms-check.js",
     "lookup": "node scripts/lookup.js"
   },
   "dependencies": {

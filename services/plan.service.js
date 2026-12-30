@@ -3,14 +3,18 @@ const Invoice = require('../models/Invoice');
 const {
   FREE_MONTHLY_LIMIT,
   PRO_PERIOD_DAYS,
+  TRIAL_DAYS,
+  TRIAL_PLAN,
+  TRIAL_SMS_FAIR_USE,
   SOFT_DELETE_RETENTION_DAYS,
+  PAID_PLAN_IDS,
   currencySymbol,
-  proPriceMinor,
   proPriceNgn,
+  proPriceMinor,
 } = require('../utils/constants');
 const { monthRangeWAT, todayWAT, addDays } = require('../utils/dates');
 const { AppError } = require('../utils/AppError');
-const { purgeOrphanedMedia } = require('../utils/storage');
+const entitlements = require('./entitlements');
 
 /** Count finalized (non-draft) invoices created in the current WAT month. */
 async function countMonthlyFinalized(userId, now = new Date()) {
@@ -25,56 +29,104 @@ async function countMonthlyFinalized(userId, now = new Date()) {
 
 async function getQuota(user, now = new Date()) {
   const { used, month, resetsOn } = await countMonthlyFinalized(user._id, now);
-  const plan = user.plan === 'pro' ? 'pro' : 'free';
-  const limit = plan === 'pro' ? null : FREE_MONTHLY_LIMIT;
+  const ent = entitlements.resolveEntitlements(user, now);
+  const limit = ent.limits.monthlyInvoices;
   return {
-    plan,
+    plan: ent.effectivePlan,
+    planName: ent.planName,
+    isTrial: ent.isTrial,
+    isPaid: ent.isPaid,
+    trialEndsAt: ent.trial.endsAt,
     limit,
     used,
-    remaining: plan === 'pro' ? null : Math.max(0, FREE_MONTHLY_LIMIT - used),
+    remaining: limit === null ? null : Math.max(0, limit - used),
     month,
     resetsOn,
   };
 }
 
-/** Throw a friendly 402 when a free-plan user has exhausted the monthly allowance. */
+/** Throw a friendly 402 when the account has exhausted its monthly invoice allowance. */
 async function ensureQuota(user, now = new Date()) {
-  if (user.plan === 'pro') return;
+  const ent = entitlements.resolveEntitlements(user, now);
+  const limit = ent.limits.monthlyInvoices;
+  if (limit === null) return;
   const { used, resetsOn } = await countMonthlyFinalized(user._id, now);
-  if (used >= FREE_MONTHLY_LIMIT) {
-    throw new AppError(
-      402,
-      'PLAN_LIMIT_REACHED',
-      `You've used all ${FREE_MONTHLY_LIMIT} free invoices this month. Upgrade to Pro for unlimited invoices, or wait until ${resetsOn}.`,
-      {
-        meta: {
-          plan: 'free',
-          limit: FREE_MONTHLY_LIMIT,
-          used,
-          resetsAt: resetsOn,
-        },
-      }
-    );
+  if (used >= limit) {
+    const message =
+      ent.effectivePlan === 'free'
+        ? `You've used all ${limit} free invoices this month. Upgrade to Starter or Pro for more, or wait until ${resetsOn}.`
+        : `You've used all ${limit} invoices on the ${ent.planName} plan this month. Upgrade to Pro for unlimited invoices, or wait until ${resetsOn}.`;
+    throw new AppError(402, 'PLAN_LIMIT_REACHED', message, {
+      meta: {
+        plan: ent.effectivePlan,
+        limit,
+        used,
+        resetsAt: resetsOn,
+        trialAvailable: ent.trial.available,
+      },
+    });
   }
 }
 
 /**
- * Activate/extend Pro. Extends from the existing renewal date when already Pro.
+ * Start the 14-day Pro trial (once per account). Called automatically when the first
+ * invoice is finalized, or manually via POST /api/v1/payments/trial.
  */
-async function activatePro(user, days = PRO_PERIOD_DAYS, now = new Date()) {
+async function startTrialIfEligible(user, now = new Date()) {
+  if (!user) return false;
+  if (String(process.env.TRIAL_DISABLED || '').toLowerCase() === 'true') return false;
+  if (user.plan !== 'free') return false;
+  if (user.trialUsedAt || user.trialEndsAt) return false;
+  user.trialUsedAt = true;
+  user.trialStartedAt = now;
+  user.trialEndsAt = new Date(now.getTime() + TRIAL_DAYS * 86400000);
+  await user.save();
+  return true;
+}
+
+/**
+ * Activate or extend a paid tier.
+ * Time is added on top of the latest of: now, an unexpired paid period, or an unexpired
+ * trial — so paying during a trial never loses the remaining trial days.
+ */
+async function activatePlan(user, tier = 'pro', options = {}, now = new Date()) {
+  if (!PAID_PLAN_IDS.includes(tier)) {
+    throw new AppError(422, 'VALIDATION_ERROR', 'Choose a valid plan.');
+  }
+  const period = options.period === 'annual' ? 'annual' : 'monthly';
+  const requestedDays = Number(options.days);
+  const durationDays =
+    Number.isFinite(requestedDays) && requestedDays > 0 ? Math.round(requestedDays) : entitlements.tierPeriodDays(tier, period);
+
   const currentRenewal = user.planRenewsAt ? new Date(user.planRenewsAt).getTime() : 0;
-  const base = user.plan === 'pro' && currentRenewal > now.getTime() ? currentRenewal : now.getTime();
-  user.plan = 'pro';
-  user.planRenewsAt = new Date(base + days * 86400000);
+  const trialEnd = user.trialEndsAt ? new Date(user.trialEndsAt).getTime() : 0;
+  const candidates = [now.getTime()];
+  if (PAID_PLAN_IDS.includes(user.plan) && currentRenewal > now.getTime()) candidates.push(currentRenewal);
+  if (user.plan === 'free' && trialEnd > now.getTime()) candidates.push(trialEnd);
+  const base = Math.max(...candidates);
+
+  user.plan = tier;
+  user.planPeriod = period;
+  user.planRenewsAt = new Date(base + durationDays * 86400000);
   await user.save();
   return user;
 }
 
-/** Downgrade users whose Pro period has ended. Returns the updated user. */
+/** Backwards-compatible helper used by Paystack webhook/verify flows. */
+async function activatePro(user, days = PRO_PERIOD_DAYS, now = new Date()) {
+  return activatePlan(user, 'pro', { days }, now);
+}
+
+/** Downgrade users whose paid period ended. Returns the updated user. */
 async function expireIfNeeded(user, now = new Date()) {
-  if (user.plan === 'pro' && user.planRenewsAt && user.planRenewsAt.getTime() <= now.getTime()) {
+  if (
+    PAID_PLAN_IDS.includes(user.plan) &&
+    user.planRenewsAt &&
+    new Date(user.planRenewsAt).getTime() <= now.getTime()
+  ) {
     user.plan = 'free';
     user.planRenewsAt = null;
+    user.planPeriod = 'monthly';
     await user.save();
   }
   return user;
@@ -82,14 +134,14 @@ async function expireIfNeeded(user, now = new Date()) {
 
 /**
  * Daily maintenance (cron 08:00 WAT):
- *  - downgrade expired Pro plans (data preserved)
+ *  - downgrade expired paid plans (data preserved)
  *  - purge invoices soft-deleted more than 30 days ago
  *  - report how many unpaid invoices are due/overdue (for reminder prompts)
  */
 async function runDailyMaintenance(now = new Date()) {
   const expired = await User.updateMany(
-    { plan: 'pro', planRenewsAt: { $ne: null, $lte: now } },
-    { $set: { plan: 'free', planRenewsAt: null } }
+    { plan: { $in: PAID_PLAN_IDS }, planRenewsAt: { $ne: null, $lte: now } },
+    { $set: { plan: 'free', planRenewsAt: null, planPeriod: 'monthly' } }
   );
 
   const cutoff = new Date(now.getTime() - SOFT_DELETE_RETENTION_DAYS * 86400000);
@@ -104,57 +156,45 @@ async function runDailyMaintenance(now = new Date()) {
     dueDate: { $type: 'string', $lte: soon },
   });
 
-  // Delete media files that are no longer referenced by any business profile
-  // (replaced logos/stamps, failed uploads, deleted accounts).
-  let orphanedMediaPurged = 0;
-  try {
-    const media = await purgeOrphanedMedia();
-    orphanedMediaPurged = (media.cloudinaryDeleted || 0) + (media.localDeleted || 0);
-  } catch (err) {
-    console.warn('[maintenance] media purge skipped:', err.message);
-  }
-
+  const expiredCount = expired.modifiedCount || 0;
   return {
-    expiredProPlans: expired.modifiedCount || 0,
+    expiredPlans: expiredCount,
+    expiredProPlans: expiredCount,
     purgedInvoices: purged.deletedCount || 0,
     remindersDue,
-    orphanedMediaPurged,
   };
 }
 
 function pricingPayload(paymentsConfigured) {
+  const currency = 'NGN';
+  const symbol = currencySymbol(currency);
   return {
     free: {
       name: 'Free',
       limit: FREE_MONTHLY_LIMIT,
       priceMinor: 0,
       priceNgn: 0,
-      currency: 'NGN',
-      currencySymbol: currencySymbol('NGN'),
+      currency,
+      currencySymbol: symbol,
       period: 'month',
-      features: [
-        `Up to ${FREE_MONTHLY_LIMIT} invoices or receipts each month`,
-        'All 3 receipt designs',
-        'Share by WhatsApp, email or link',
-        'Public customer view with PDF download',
-      ],
+      features: entitlements.PLAN_DEFS.free.features,
     },
     pro: {
       name: 'Pro',
       limit: null,
       priceMinor: proPriceMinor(),
       priceNgn: proPriceNgn(),
-      currency: 'NGN',
-      currencySymbol: currencySymbol('NGN'),
+      currency,
+      currencySymbol: symbol,
       period: 'month',
-      features: [
-        'All free tier features',
-        'Unlimited invoices & receipts',
-        'Share by SMS too',
-        'Your custom logo, stamp or signature image',
-        'Payment reminders',
-        'Priority WhatsApp support',
-      ],
+      features: entitlements.PLAN_DEFS.pro.features,
+    },
+    tiers: entitlements.allPublicTiers(),
+    trial: {
+      enabled: String(process.env.TRIAL_DISABLED || '').toLowerCase() !== 'true',
+      days: TRIAL_DAYS,
+      plan: TRIAL_PLAN,
+      smsFairUse: TRIAL_SMS_FAIR_USE,
     },
     paymentsConfigured: !!paymentsConfigured,
     supportWhatsapp: process.env.SUPPORT_WHATSAPP || '',
@@ -165,6 +205,8 @@ module.exports = {
   countMonthlyFinalized,
   getQuota,
   ensureQuota,
+  startTrialIfEligible,
+  activatePlan,
   activatePro,
   expireIfNeeded,
   runDailyMaintenance,

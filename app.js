@@ -8,6 +8,7 @@ const helmet = require('helmet');
 const compression = require('compression');
 const mongoSanitize = require('express-mongo-sanitize');
 const sharp = require('sharp');
+const mongoose = require('mongoose');
 
 const { AppError } = require('./utils/AppError');
 const { asyncHandler } = require('./utils/asyncHandler');
@@ -17,7 +18,11 @@ const { requireAuth } = require('./middleware/auth');
 const { clientUrl } = require('./utils/constants');
 const { getPublicState } = require('./services/invoice.service');
 const { buildInvoiceOgMeta, injectOgIntoHtml, escapeHtml } = require('./utils/ogMeta');
-const { processWebhookEvent, verifyWebhookSignature } = require('./services/payment.service');
+const { processWebhookEvent, verifyWebhookSignature, paystackConfigured } = require('./services/payment.service');
+const { smsStatus } = require('./utils/sms');
+const { smtpConfigured } = require('./utils/emailService');
+const { isCloudinaryEnabled } = require('./utils/storage');
+const { processAutomatedReminders } = require('./services/reminder.service');
 
 const authRoutes = require('./routes/auth.routes');
 const usersRoutes = require('./routes/users.routes');
@@ -25,6 +30,24 @@ const businessRoutes = require('./routes/business.routes');
 const invoiceRoutes = require('./routes/invoice.routes');
 const publicRoutes = require('./routes/public.routes');
 const paymentsRoutes = require('./routes/payments.routes');
+const adminRoutes = require('./routes/admin.routes');
+
+/**
+ * Admin console (Angular 21 app in <repo>/admin) is built to admin/dist/admin/browser and served at /admin.
+ * ADMIN_DIST can override the folder; the last candidate keeps the old static folder working if present.
+ */
+function adminDistDir() {
+  const candidates = [
+    process.env.ADMIN_DIST,
+    path.join(__dirname, '..', 'admin', 'dist', 'admin', 'browser'),
+    path.join(__dirname, '..', 'admin', 'dist', 'admin'),
+    path.join(__dirname, '..', 'admin'),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) return dir;
+  }
+  return null;
+}
 
 function uploadsDir() {
   return path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, 'uploads'));
@@ -181,18 +204,34 @@ function createApp() {
   app.get('/robots.txt', (req, res) => {
     res
       .type('text/plain')
-      .send('User-agent: *\nAllow: /\nDisallow: /v/\nDisallow: /api/\nDisallow: /dashboard\nDisallow: /invoices\nDisallow: /settings\n');
+      .send(
+        'User-agent: *\nAllow: /\nDisallow: /v/\nDisallow: /api/\nDisallow: /admin\nDisallow: /dashboard\nDisallow: /invoices\nDisallow: /settings\n'
+      );
   });
 
   // API v1
   const api = express.Router();
-  api.get('/health', (req, res) => res.json({ ok: true }));
+  api.get('/health', (req, res) =>
+    res.json({
+      ok: true,
+      service: 'receipts-online',
+      time: new Date().toISOString(),
+      services: {
+        db: mongoose.connection.readyState === 1,
+        sms: smsStatus(),
+        email: smtpConfigured() ? 'smtp' : 'console',
+        payments: paystackConfigured() ? 'configured' : 'disabled',
+        storage: isCloudinaryEnabled() ? 'cloudinary' : 'local',
+      },
+    })
+  );
   api.use('/auth', authLimiter, authRoutes);
   api.use('/users', requireAuth, usersRoutes);
   api.use('/business', requireAuth, businessRoutes);
   api.use('/invoices', requireAuth, invoiceRoutes);
   api.use('/public', publicLimiter, publicRoutes);
   api.use('/payments', paymentsRoutes);
+  api.use('/admin', requireAuth, adminRoutes);
   api.use((req, res, next) => next(new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.')));
   app.use('/api/v1', generalLimiter, api);
 
@@ -233,6 +272,30 @@ function createApp() {
     })
   );
 
+  // Admin console (built Angular app from <repo>/admin) — served at /admin with hash routing.
+  const adminDir = adminDistDir();
+  if (adminDir) {
+    // redirect:false → GET /admin is answered by the fallback below with index.html (no 301 to /admin/).
+    app.use(
+      '/admin',
+      express.static(adminDir, {
+        index: 'index.html',
+        redirect: false,
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          const hashed = /-([A-Za-z0-9_-]{8,})\.[a-z0-9]+$/i.test(base) || /^(chunk|main|styles|polyfills|worker)-/i.test(base);
+          if (hashed) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          else res.setHeader('Cache-Control', 'no-cache');
+        },
+      })
+    );
+    app.get(/^\/admin(\/.*)?$/, (req, res, next) => {
+      if (req.method !== 'GET') return next();
+      res.setHeader('Cache-Control', 'no-cache');
+      res.sendFile(path.join(adminDir, 'index.html'));
+    });
+  }
+
   // Production: serve the built Angular app + SPA fallback for non-API routes.
   const distDir = frontendDistDir();
   if (distDir) {
@@ -249,7 +312,7 @@ function createApp() {
         },
       })
     );
-    app.get(/^\/(?!api\/|uploads\/|v\/|robots\.txt|og-default\.png).*/, (req, res, next) => {
+    app.get(/^\/(?!api\/|uploads\/|v\/|admin|robots\.txt|og-default\.png).*/, (req, res, next) => {
       if (req.method !== 'GET') return next();
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
@@ -264,4 +327,4 @@ function createApp() {
   return app;
 }
 
-module.exports = { createApp, ensureDefaultOgImage, frontendDistDir };
+module.exports = { createApp, ensureDefaultOgImage, frontendDistDir, adminDistDir, processAutomatedReminders };

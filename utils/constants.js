@@ -23,6 +23,13 @@ const FOOTER_DEFAULT = 'Goods bought in good condition are not returnable. Thank
 
 const FREE_MONTHLY_LIMIT = 10;
 const PRO_PERIOD_DAYS = 30;
+const ANNUAL_PERIOD_DAYS = 365;
+const TRIAL_DAYS = 14;
+const TRIAL_PLAN = 'pro';
+const TRIAL_SMS_FAIR_USE = 20;
+const PLAN_IDS = ['free', 'starter', 'pro', 'business'];
+const PAID_PLAN_IDS = ['starter', 'pro', 'business'];
+const OTP_DAILY_LIMIT = 12;
 const MAX_MEDIA_BYTES = 500 * 1024;
 const SAVED_ITEMS_MAX = 50;
 const SAVED_CUSTOMERS_MAX = 200;
@@ -39,7 +46,9 @@ const PRO_FEATURES = [
 
 const LAYOUT_STYLES = ['classic-booklet', 'modern-corporate', 'thermal-pos'];
 const HEADER_ALIGNMENTS = ['left', 'center'];
-const PAYMENT_METHODS = ['cash', 'transfer', 'pos', 'other'];
+// 'online' is reserved for provider-verified payments (Paystack) and is never accepted from owner input.
+const PAYMENT_METHODS = ['cash', 'transfer', 'pos', 'online', 'other'];
+const MANUAL_PAYMENT_METHODS = ['cash', 'transfer', 'pos', 'other'];
 
 function currencySymbol(code) {
   return CURRENCY_SYMBOLS[code] || CURRENCY_SYMBOLS.NGN;
@@ -58,8 +67,14 @@ function isProd() {
   return process.env.NODE_ENV === 'production';
 }
 
+/**
+ * Canonical public base URL for links, OG tags and payment callbacks.
+ * APP_BASE_URL (the real production domain) wins over CLIENT_URL (which may be a localhost
+ * or a comma-separated CORS allowlist).
+ */
 function clientUrl() {
-  return (process.env.CLIENT_URL || 'http://localhost:4200').split(',')[0].trim().replace(/\/$/, '');
+  const raw = (process.env.APP_BASE_URL || process.env.CLIENT_URL || 'http://localhost:4200').trim();
+  return raw.split(',')[0].trim().replace(/\/$/, '');
 }
 
 module.exports = {
@@ -69,6 +84,13 @@ module.exports = {
   FOOTER_DEFAULT,
   FREE_MONTHLY_LIMIT,
   PRO_PERIOD_DAYS,
+  ANNUAL_PERIOD_DAYS,
+  TRIAL_DAYS,
+  TRIAL_PLAN,
+  TRIAL_SMS_FAIR_USE,
+  PLAN_IDS,
+  PAID_PLAN_IDS,
+  OTP_DAILY_LIMIT,
   MAX_MEDIA_BYTES,
   SAVED_ITEMS_MAX,
   SAVED_CUSTOMERS_MAX,
@@ -77,6 +99,7 @@ module.exports = {
   LAYOUT_STYLES,
   HEADER_ALIGNMENTS,
   PAYMENT_METHODS,
+  MANUAL_PAYMENT_METHODS,
   currencySymbol,
   proPriceNgn,
   proPriceMinor,

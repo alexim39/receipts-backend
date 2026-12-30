@@ -50,6 +50,13 @@ const paymentSchema = new mongoose.Schema({
   reference: { type: String, trim: true, maxlength: 120, default: '' },
   clientRequestId: { type: String },
   reversalOf: { type: mongoose.Schema.Types.ObjectId },
+  // Provider-verified online payments only (method: 'online'). No defaults so the partial
+  // unique index below only covers payments that actually carry a provider reference.
+  provider: { type: String },
+  providerReference: { type: String },
+  providerEventId: { type: String },
+  /** Platform fee (minor units) expected for this online payment — used by admin reconciliation. */
+  platformFeeMinor: { type: Number, min: 0 },
   paidAt: { type: Date, default: Date.now },
 });
 
@@ -153,6 +160,8 @@ const invoiceSchema = new mongoose.Schema(
     status: { type: String, enum: ['UNPAID', 'PARTIAL', 'PAID'], default: 'UNPAID' },
 
     payments: { type: [paymentSchema], default: [] },
+    /** Method of the latest active payment (e.g. 'online') — drives "Paid online" badges. */
+    lastPaymentMethod: { type: String, default: '', maxlength: 20 },
     paymentClaimedAt: { type: Date, default: null },
     lastReminderSentAt: { type: Date, default: null },
 
@@ -188,6 +197,11 @@ invoiceSchema.index({ userId: 1, isDeleted: 1, finalizedAt: -1 });
 invoiceSchema.index({ userId: 1, status: 1 });
 invoiceSchema.index({ userId: 1, dueDate: 1 });
 invoiceSchema.index({ userId: 1, isDraft: 1, finalizedAt: 1 });
+// One provider payment reference can only ever be credited to one invoice/payment entry.
+invoiceSchema.index(
+  { 'payments.providerReference': 1 },
+  { unique: true, partialFilterExpression: { 'payments.providerReference': { $type: 'string' } } }
+);
 
 invoiceSchema.set('toJSON', {
   transform: (doc, ret) => {

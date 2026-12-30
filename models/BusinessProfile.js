@@ -95,6 +95,10 @@ const businessProfileSchema = new mongoose.Schema(
       type: signatureConfigSchema,
       default: () => ({}),
     },
+    /** Opt-in: automatic email/SMS payment reminders before/after the due date (paid tiers). */
+    automatedReminders: { type: Boolean, default: false },
+    /** Whether public invoice links show a "Pay online" button when a payout account is connected. */
+    onlinePaymentsEnabled: { type: Boolean, default: true },
   },
   {
     timestamps: true,

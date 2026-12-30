@@ -1,93 +1,88 @@
 const crypto = require('crypto');
 const WebhookEvent = require('../models/WebhookEvent');
 const User = require('../models/User');
-const { activatePro } = require('./plan.service');
+const { activatePlan } = require('./plan.service');
+const { tierPriceMinor, tierPeriodDays } = require('./entitlements');
 const { AppError } = require('../utils/AppError');
-const { proPriceMinor, proPriceNgn, clientUrl, PRO_PERIOD_DAYS } = require('../utils/constants');
+const { proPriceNgn, clientUrl, PAID_PLAN_IDS } = require('../utils/constants');
+const paystack = require('./paystack.service');
+const onlinePayments = require('./onlinePayment.service');
 
-/** Paystack secret key — accepts both PAYSTACK_SECRET_KEY and the legacy PAYSTACKTOKEN name. */
-function paystackKey() {
-  return (process.env.PAYSTACK_SECRET_KEY || process.env.PAYSTACKTOKEN || '').trim();
+function normalizeOrder(body = {}) {
+  const tier = PAID_PLAN_IDS.includes(body.tier) ? body.tier : 'pro';
+  const period = body.period === 'annual' ? 'annual' : 'monthly';
+  return { tier, period };
 }
 
-function paystackConfigured() {
-  return !!paystackKey();
-}
-
-function paystackHeaders() {
-  return {
-    Authorization: `Bearer ${paystackKey()}`,
-    'Content-Type': 'application/json',
-  };
-}
+const paystackConfigured = paystack.paystackConfigured;
+const verifyWebhookSignature = paystack.verifyWebhookSignature;
 
 /**
- * Initialize a Paystack transaction for the Pro plan.
- * Returns { authorizationUrl, reference }.
+ * Initialize a Paystack transaction for a paid tier (defaults to Pro monthly).
+ * Returns { authorizationUrl, reference, tier, period }.
  */
-async function initializeUpgrade(user) {
+async function initializeUpgrade(user, body = {}) {
+  const { tier, period } = normalizeOrder(body);
   if (!paystackConfigured()) {
     throw new AppError(
       503,
       'PAYMENTS_NOT_CONFIGURED',
-      "Online card payments aren't set up yet. Please contact support on WhatsApp to upgrade to Pro.",
+      "Online card payments aren't set up yet. Please contact support on WhatsApp to upgrade.",
       { meta: { supportWhatsapp: process.env.SUPPORT_WHATSAPP || '' } }
     );
   }
+  const amountMinor = tierPriceMinor(tier, period);
   const reference = `ro_${String(user._id).slice(-8)}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
   const email = user.email || `user${String(user.phone).replace(/\D/g, '')}@receipts.online`;
 
-  let response;
+  let data;
   try {
-    response = await fetch('https://api.paystack.co/transaction/initialize', {
-      method: 'POST',
-      headers: paystackHeaders(),
-      body: JSON.stringify({
-        email,
-        amount: proPriceMinor(),
-        currency: 'NGN',
-        reference,
-        metadata: { userId: String(user._id), purpose: 'receipts-online-pro' },
-        callback_url: `${clientUrl()}/upgrade?reference=${reference}`,
-      }),
+    data = await paystack.initializeTransaction({
+      email,
+      amount: amountMinor,
+      currency: 'NGN',
+      reference,
+      metadata: { userId: String(user._id), purpose: 'receipts-online-pro', tier, period },
+      callback_url: `${clientUrl()}/upgrade?reference=${reference}`,
     });
   } catch (err) {
-    console.error('[paystack] initialize network error:', err.message);
-    throw new AppError(502, 'PAYMENT_PROVIDER_ERROR', 'We could not reach the payment provider. Please try again.');
-  }
-
-  const data = await response.json().catch(() => null);
-  if (!response.ok || !data || !data.status || !data.data || !data.data.authorization_url) {
-    console.error('[paystack] initialize failed:', data && data.message);
+    if (err instanceof AppError) throw err;
+    console.error('[paystack] initialize failed:', err.message);
     throw new AppError(502, 'PAYMENT_PROVIDER_ERROR', 'We could not start the payment. Please try again.');
   }
-  return { authorizationUrl: data.data.authorization_url, reference: data.data.reference || reference };
+  if (!data || !data.authorization_url) {
+    throw new AppError(502, 'PAYMENT_PROVIDER_ERROR', 'We could not start the payment. Please try again.');
+  }
+  return {
+    authorizationUrl: data.authorization_url,
+    reference: data.reference || reference,
+    tier,
+    period,
+  };
 }
 
 /**
- * Verify a transaction server-side with Paystack and activate Pro when valid.
+ * Verify a transaction server-side with Paystack and activate the purchased tier when valid.
  */
 async function verifyUpgrade(user, reference) {
   if (!paystackConfigured()) {
-    throw new AppError(503, 'PAYMENTS_NOT_CONFIGURED', "Online card payments aren't set up yet. Please contact support on WhatsApp to upgrade to Pro.");
+    throw new AppError(503, 'PAYMENTS_NOT_CONFIGURED', "Online card payments aren't set up yet. Please contact support on WhatsApp to upgrade.");
   }
   if (!reference || typeof reference !== 'string' || !/^[A-Za-z0-9_\-]{3,100}$/.test(reference)) {
     throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'We could not verify this payment. Please contact support if you were charged.');
   }
 
-  let response;
+  let tx;
   try {
-    response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
-      headers: { Authorization: `Bearer ${paystackKey()}` },
-    });
+    tx = await paystack.verifyTransaction(reference);
   } catch (err) {
-    console.error('[paystack] verify network error:', err.message);
+    if (err instanceof paystack.PaystackError) {
+      throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'We could not confirm this payment yet. If you were charged, please contact support.');
+    }
+    if (err instanceof AppError) throw err;
     throw new AppError(502, 'PAYMENT_PROVIDER_ERROR', 'We could not reach the payment provider. Please try again.');
   }
-
-  const data = await response.json().catch(() => null);
-  const tx = data && data.data;
-  if (!response.ok || !data || !data.status || !tx || tx.status !== 'success') {
+  if (!tx || tx.status !== 'success') {
     throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'We could not confirm this payment yet. If you were charged, please contact support.');
   }
 
@@ -95,29 +90,28 @@ async function verifyUpgrade(user, reference) {
   if (metaUserId !== String(user._id)) {
     throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'This payment does not belong to your account.');
   }
-  if (Number(tx.amount) < proPriceMinor()) {
-    throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'The amount paid does not match the Pro plan price.');
+  const { tier, period } = normalizeOrder(tx.metadata || {});
+  if (Number(tx.amount) < tierPriceMinor(tier, period)) {
+    throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'The amount paid does not match the plan price.');
   }
 
-  return activatePro(user, PRO_PERIOD_DAYS);
-}
-
-function verifyWebhookSignature(rawBody, signature) {
-  if (!paystackConfigured() || !signature || !rawBody) return false;
-  const expected = crypto.createHmac('sha512', paystackKey()).update(rawBody).digest('hex');
-  const a = Buffer.from(String(signature));
-  const b = Buffer.from(expected);
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  return activatePlan(user, tier, { period, days: tierPeriodDays(tier, period) });
 }
 
 /**
  * Process a verified Paystack webhook event. Returns { received: true }.
- * Only charge.success events that belong to a Receipts.online user activate Pro.
+ * Handles:
+ *  - charge.success with purpose 'receipts-online-pro' → activate/extend the purchased plan
+ *  - charge.success with purpose 'invoice-payment' → credit the invoice (receipt conversion on full payment)
+ *  - refund.processed / charge.refunded → reverse the matching online payment
+ *  - dispute events → logged for manual review (no automatic reversal)
  */
 async function processWebhookEvent(event) {
   if (!event || !event.event) return { received: true };
-  const eventId = String(event.data && event.data.id ? `${event.event}:${event.data.id}` : event.event + ':' + (event.data && event.data.reference || 'unknown'));
+  const dataObj = event.data || {};
+  const eventId = String(
+    dataObj.id ? `${event.event}:${dataObj.id}` : `${event.event}:${dataObj.reference || dataObj.transaction_reference || 'unknown'}`
+  );
 
   // Dedupe by event id (unique index). Ignore duplicates quietly.
   try {
@@ -127,13 +121,56 @@ async function processWebhookEvent(event) {
     throw err;
   }
 
-  if (event.event === 'charge.success' && event.data) {
-    const data = event.data;
-    const meta = data.metadata || {};
-    const userId = meta.userId;
-    if (meta.purpose === 'receipts-online-pro' && userId && Number(data.amount) >= proPriceMinor()) {
-      const user = await User.findById(userId);
-      if (user) await activatePro(user, PRO_PERIOD_DAYS);
+  try {
+    if (event.event === 'charge.success' && event.data) {
+      const data = event.data;
+      const meta = data.metadata || {};
+      if (meta.purpose === 'receipts-online-pro') {
+        const userId = meta.userId;
+        const { tier, period } = normalizeOrder(meta);
+        if (userId && Number(data.amount) >= tierPriceMinor(tier, period)) {
+          const user = await User.findById(userId);
+          if (user) await activatePlan(user, tier, { period, days: tierPeriodDays(tier, period) });
+        }
+      } else if (meta.purpose === 'invoice-payment') {
+        const result = await onlinePayments.settleOnlinePaymentFromData(data);
+        console.log(
+          `[paystack] online invoice payment ref=${result.reference} invoice=${result.invoice && result.invoice.invoiceNumber} status=${result.invoice && result.invoice.status}${result.replayed ? ' (already credited)' : ''}`
+        );
+      }
+    } else if (event.event === 'refund.processed' || event.event === 'charge.refunded') {
+      const reference =
+        dataObj.transaction_reference ||
+        dataObj.reference ||
+        (dataObj.transaction && dataObj.transaction.reference) ||
+        '';
+      if (reference) {
+        await onlinePayments.reverseOnlinePaymentByReference(reference, event.event);
+      }
+    } else if (String(event.event).startsWith('charge.dispute')) {
+      const reference = (dataObj.transaction && dataObj.transaction.reference) || dataObj.reference || '';
+      console.warn(`[paystack] dispute event ${event.event} reference=${reference} — review in the Paystack dashboard`);
+    }
+  } catch (err) {
+    // Never fail the webhook acknowledgement for a business-rule mismatch; log for follow-up.
+    console.error(`[paystack] webhook ${event.event} processing error: ${err.message}`);
+    try {
+      const meta = (event.data && event.data.metadata) || {};
+      if (event.event === 'charge.success' && meta.purpose === 'invoice-payment' && event.data && event.data.reference) {
+        await onlinePayments.flagPayment({
+          kind: 'invalid_payment',
+          reference: String(event.data.reference),
+          invoiceId: meta.invoiceId,
+          invoiceNumber: meta.invoiceNumber || '',
+          businessId: meta.businessId,
+          userId: meta.userId,
+          amountMinor: Number(event.data.amount) || 0,
+          currency: event.data.currency || '',
+          details: { event: event.event, error: String(err.message || err).slice(0, 200) },
+        });
+      }
+    } catch (flagErr) {
+      console.error(`[paystack] webhook flag error: ${flagErr.message}`);
     }
   }
   return { received: true };

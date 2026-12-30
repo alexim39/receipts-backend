@@ -3,18 +3,18 @@ const { requireAuth } = require('../middleware/auth');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { safeUser } = require('../utils/user');
-const { isProd } = require('../utils/constants');
+const { isProd, PAID_PLAN_IDS } = require('../utils/constants');
 const { initializeUpgrade, verifyUpgrade } = require('../services/payment.service');
-const { activatePro } = require('../services/plan.service');
+const { activatePlan, startTrialIfEligible, expireIfNeeded } = require('../services/plan.service');
 
 const router = express.Router();
 
-/* POST /api/v1/payments/upgrade */
+/* POST /api/v1/payments/upgrade  { tier?, period? } — defaults to Pro monthly */
 router.post(
   '/upgrade',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const result = await initializeUpgrade(req.user);
+    const result = await initializeUpgrade(req.user, req.body || {});
     res.json(result);
   })
 );
@@ -29,13 +29,48 @@ router.get(
   })
 );
 
-/* POST /api/v1/payments/dev-upgrade — local testing only */
+/* POST /api/v1/payments/trial — start the one-time 14-day Pro trial (also auto-starts on first invoice) */
+router.post(
+  '/trial',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const started = await startTrialIfEligible(req.user);
+    await expireIfNeeded(req.user);
+    res.json({ started, user: safeUser(req.user) });
+  })
+);
+
+/* POST /api/v1/payments/dev-upgrade — local testing only (kept for backwards compatibility) */
 router.post(
   '/dev-upgrade',
   requireAuth,
   asyncHandler(async (req, res) => {
     if (isProd()) throw new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.');
-    const user = await activatePro(req.user);
+    const user = await activatePlan(req.user, 'pro', { period: 'monthly' });
+    res.json({ user: safeUser(user) });
+  })
+);
+
+/* POST /api/v1/payments/dev-set-plan — local testing only: simulate any plan/trial state */
+router.post(
+  '/dev-set-plan',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    if (isProd()) throw new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.');
+    const body = req.body || {};
+    const user = req.user;
+    if (body.plan === 'free') {
+      user.plan = 'free';
+      user.planRenewsAt = null;
+      user.planPeriod = 'monthly';
+      await user.save();
+    } else if (PAID_PLAN_IDS.includes(body.plan)) {
+      await activatePlan(user, body.plan, { period: body.period, days: body.days });
+    }
+    if (body.trialUsed !== undefined) user.trialUsedAt = !!body.trialUsed;
+    if (body.trialEndsAt !== undefined) user.trialEndsAt = body.trialEndsAt ? new Date(body.trialEndsAt) : null;
+    if (body.trialStartedAt !== undefined) user.trialStartedAt = body.trialStartedAt ? new Date(body.trialStartedAt) : null;
+    await user.save();
     res.json({ user: safeUser(user) });
   })
 );

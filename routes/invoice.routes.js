@@ -5,10 +5,12 @@ const { requireInvoiceQuota } = require('../middleware/planLimit');
 const { emailLimiter } = require('../middleware/rateLimit');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
-const { isValidDateOnly } = require('../utils/dates');
-const { PAYMENT_METHODS, isProd } = require('../utils/constants');
+const { isValidDateOnly, todayWAT } = require('../utils/dates');
+const { MANUAL_PAYMENT_METHODS, isProd } = require('../utils/constants');
 const { sendMail, smtpConfigured } = require('../utils/emailService');
-const { emailContent } = require('../services/share.service');
+const { emailContent, publicLink } = require('../services/share.service');
+const { canUse } = require('../services/entitlements');
+const Invoice = require('../models/Invoice');
 const {
   findOwnedInvoice,
   upsertDraft,
@@ -104,7 +106,8 @@ const paymentSchema = z
   .object({
     full: z.boolean().optional(),
     amountMinor: z.number().int('Enter a whole amount').positive('Enter an amount greater than zero').optional(),
-    method: z.enum(PAYMENT_METHODS).optional().default('transfer'),
+    // 'online' is intentionally excluded: online payments are only recorded by the verified provider flow.
+    method: z.enum(MANUAL_PAYMENT_METHODS).optional().default('transfer'),
     reference: z.string().trim().max(120).optional().default(''),
     clientRequestId: z.string().trim().max(80).optional(),
   })
@@ -142,6 +145,86 @@ router.get(
   asyncHandler(async (req, res) => {
     const suggestions = await searchSuggestions(req.user, req.query.q);
     res.json({ suggestions });
+  })
+);
+
+/* GET /api/v1/invoices/export.csv — Business plan CSV export of invoices/payments */
+router.get(
+  '/export.csv',
+  asyncHandler(async (req, res) => {
+    if (!canUse(req.user, 'csvExport')) {
+      throw new AppError(403, 'PRO_FEATURE', 'CSV export is a Business plan feature. Upgrade to Business to export your invoices.', {
+        meta: { feature: 'csvExport', requiredPlan: 'business' },
+      });
+    }
+    const invoices = await Invoice.find({ userId: req.user._id, isDraft: false, isDeleted: false })
+      .sort({ finalizedAt: 1 })
+      .lean();
+    const money = (minor) => ((Number(minor) || 0) / 100).toFixed(2);
+    const cell = (value) => {
+      let s = String(value == null ? '' : value);
+      // Neutralise spreadsheet formula injection (=, +, -, @ at the start of a cell).
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const header = [
+      'Invoice Number',
+      'Receipt Number',
+      'Type',
+      'Status',
+      'Customer',
+      'Items',
+      'Issue Date',
+      'Due Date',
+      'Currency',
+      'Subtotal',
+      'Discount',
+      'VAT',
+      'Total',
+      'Amount Paid',
+      'Balance Due',
+      'Payments',
+      'Public Link',
+      'Finalized At',
+    ];
+    const rows = [header.map(cell).join(',')];
+    for (const inv of invoices) {
+      const snap = inv.businessSnapshot || {};
+      const payments = (inv.payments || [])
+        .map((p) => {
+          const label = `${p.type === 'reversal' ? 'reversal' : 'payment'} ${p.method || ''} ${money(p.amountMinor)}`;
+          return p.reference ? `${label} (${p.reference})` : label;
+        })
+        .join('; ');
+      rows.push(
+        [
+          inv.invoiceNumber,
+          inv.receiptNumber || '',
+          inv.documentType,
+          inv.status,
+          (inv.customer && inv.customer.name) || '',
+          (inv.items || []).map((item) => `${item.description} x${item.quantity} @ ${money(item.unitPriceMinor)}`).join('; '),
+          inv.issueDate || '',
+          inv.dueDate || '',
+          snap.currencyCode || 'NGN',
+          money(inv.subTotalMinor),
+          money(inv.discountMinor),
+          money(inv.vatAmountMinor),
+          money(inv.grandTotalMinor),
+          money(inv.amountPaidMinor),
+          money(inv.balanceDueMinor),
+          payments,
+          inv.publicSlug && !inv.shareRevoked ? publicLink(inv) : '',
+          inv.finalizedAt ? new Date(inv.finalizedAt).toISOString() : '',
+        ]
+          .map(cell)
+          .join(',')
+      );
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="receipts-online-invoices-${todayWAT()}.csv"`);
+    // UTF-8 BOM so Excel opens ₦/accented names correctly.
+    res.send(`\uFEFF${rows.join('\r\n')}\r\n`);
   })
 );
 
