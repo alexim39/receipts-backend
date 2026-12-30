@@ -101,6 +101,8 @@ function createApp() {
   app.set('trust proxy', 1);
 
   // Allow receipt images from Cloudinary (business logos, stamps/signatures) under the strict CSP.
+  // `connect-src` must include Cloudinary too: the Angular service worker re-fetches <img> requests
+  // through fetch(), which is governed by connect-src (otherwise it falls back to default-src 'self').
   const cspDefaults = helmet.contentSecurityPolicy.getDefaultDirectives();
   app.use(
     helmet({
@@ -109,6 +111,7 @@ function createApp() {
         directives: {
           ...cspDefaults,
           'img-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
+          'connect-src': ["'self'", 'https://res.cloudinary.com', 'https://api.cloudinary.com'],
         },
       },
     })

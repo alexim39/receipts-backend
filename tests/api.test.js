@@ -800,6 +800,12 @@ describe('Account settings, email sharing, export & deletion', () => {
     const health = await api().get('/api/v1/health');
     expect(health.status).toBe(200);
     expect(health.body.ok).toBe(true);
+    // CSP must allow Cloudinary images AND connect-src (Angular service worker fetch()es <img> requests).
+    const csp = String(health.headers['content-security-policy'] || '');
+    expect(csp).toContain('img-src');
+    expect(csp).toMatch(/img-src[^;]*https:\/\/res\.cloudinary\.com/);
+    expect(csp).toMatch(/connect-src[^;]*https:\/\/res\.cloudinary\.com/);
+    expect(csp).toMatch(/img-src[^;]*blob:/);
     const robots = await api().get('/robots.txt');
     expect(robots.status).toBe(200);
     expect(robots.text).toContain('Disallow: /v/');
