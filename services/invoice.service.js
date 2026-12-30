@@ -674,6 +674,66 @@ async function signCustomerInvoice(slug, body) {
   return { customerSignature: publicCustomerSignature(sig) };
 }
 
+function editDistance(a, b) {
+  const s = String(a || '').toLowerCase();
+  const t = String(b || '').toLowerCase();
+  if (s === t) return 0;
+  if (!s.length) return t.length;
+  if (!t.length) return s.length;
+  let prev = Array.from({ length: t.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= s.length; i += 1) {
+    const cur = [i];
+    for (let j = 1; j <= t.length; j += 1) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = cur;
+  }
+  return prev[t.length];
+}
+
+/**
+ * Typo-tolerant suggestions for dashboard search with no results.
+ * Compares the query against this user's customer names and invoice numbers.
+ */
+async function searchSuggestions(user, rawQuery) {
+  const q = String(rawQuery || '').trim().toLowerCase().slice(0, 60);
+  if (!q) return [];
+  const [names, numbers] = await Promise.all([
+    Invoice.distinct('customer.name', { userId: user._id, isDraft: false, isDeleted: false }),
+    Invoice.distinct('invoiceNumber', { userId: user._id, isDraft: false, isDeleted: false }),
+  ]);
+  const candidates = Array.from(new Set([...numbers.filter(Boolean), ...names.filter(Boolean)].map(String))).slice(0, 600);
+  const compactQ = q.replace(/[^a-z0-9]/g, '');
+  const scored = [];
+  for (const c of candidates) {
+    const lower = c.toLowerCase();
+    const compactC = lower.replace(/[^a-z0-9]/g, '');
+    let best = 99;
+    const whole = editDistance(compactQ, compactC);
+    if (whole <= Math.max(1, Math.min(3, Math.floor(compactQ.length / 3)))) best = whole;
+    const qTokens = q.split(/\s+/).filter(Boolean);
+    const cTokens = lower.split(/\s+/).filter(Boolean);
+    for (const token of cTokens) {
+      if (q.length >= 2 && token.startsWith(q)) best = Math.min(best, 0.4);
+      const d = editDistance(q, token);
+      if (d <= (q.length <= 3 ? 1 : q.length <= 6 ? 2 : 3)) best = Math.min(best, d);
+    }
+    for (const qt of qTokens) {
+      if (qt.length < 3) continue;
+      for (const token of cTokens) {
+        const d = editDistance(qt, token);
+        if (d <= (qt.length <= 4 ? 1 : 2)) best = Math.min(best, d + 0.2);
+      }
+    }
+    if (best <= 3) scored.push({ value: c, score: best });
+  }
+  return scored
+    .sort((a, b) => a.score - b.score || a.value.localeCompare(b.value))
+    .slice(0, 5)
+    .map((s) => s.value);
+}
+
 async function claimPayment(slug) {
   const state = await getPublicState(slug);
   if (state.state === 'not_found') {
@@ -715,6 +775,7 @@ module.exports = {
   publicInvoicePayload,
   signCustomerInvoice,
   claimPayment,
+  searchSuggestions,
   whatsappMessage,
   reminderMessage,
   publicLink,

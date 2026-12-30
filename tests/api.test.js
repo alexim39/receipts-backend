@@ -969,3 +969,34 @@ describe('Digital signatures', () => {
     expect(revoked.body.error.code).toBe('LINK_UNAVAILABLE');
   });
 });
+
+describe('Search suggestions (typo-tolerant)', () => {
+  it('suggests customer names and invoice numbers for near-miss queries', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    await createInvoice(u.token, { customer: { name: 'Adeola Furniture Stores', phone: '08023456789' }, items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    await createInvoice(u.token, { customer: { name: 'Tunde Motors', phone: '08023456789' }, items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+
+    const typo = await api().get('/api/v1/invoices/suggestions').query({ q: 'adeola furnitur' }).set(auth(u.token));
+    expect(typo.status).toBe(200);
+    expect(typo.body.suggestions).toContain('Adeola Furniture Stores');
+
+    const token = await api().get('/api/v1/invoices/suggestions').query({ q: 'tund' }).set(auth(u.token));
+    expect(token.body.suggestions).toContain('Tunde Motors');
+
+    const number = await api().get('/api/v1/invoices/suggestions').query({ q: 'inv-0002' }).set(auth(u.token));
+    expect(number.body.suggestions).toContain('INV-0002');
+
+    const nonsense = await api().get('/api/v1/invoices/suggestions').query({ q: 'zzzzqqqqxxxx' }).set(auth(u.token));
+    expect(nonsense.body.suggestions).toEqual([]);
+
+    const empty = await api().get('/api/v1/invoices/suggestions').query({ q: '' }).set(auth(u.token));
+    expect(empty.status).toBe(200);
+    expect(empty.body.suggestions).toEqual([]);
+
+    // Another user's customers never leak into suggestions
+    const other = await registerAndVerify();
+    const otherRes = await api().get('/api/v1/invoices/suggestions').query({ q: 'adeola furnitur' }).set(auth(other.token));
+    expect(otherRes.body.suggestions).toEqual([]);
+  });
+});

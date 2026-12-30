@@ -208,6 +208,8 @@ function createApp() {
       const renderHtml = (status, meta) => {
         const indexFile = path.join(distDir, 'index.html');
         const html = fs.readFileSync(indexFile, 'utf8');
+        // Dynamic per-link OG HTML must never be cached (status/history changes).
+        res.setHeader('Cache-Control', 'no-store');
         res.status(status).type('html').send(injectOgIntoHtml(html, meta));
       };
 
@@ -234,9 +236,22 @@ function createApp() {
   // Production: serve the built Angular app + SPA fallback for non-API routes.
   const distDir = frontendDistDir();
   if (distDir) {
-    app.use(express.static(distDir, { index: false, maxAge: '1h' }));
+    // Hashed build assets are immutable (cache 1 year); index.html must always revalidate
+    // so users pick up new deployments immediately.
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          const hashed = /-([A-Za-z0-9_-]{8,})\.[a-z0-9]+$/i.test(base) || /^(chunk|main|styles|polyfills|worker)-/i.test(base);
+          if (hashed) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          else res.setHeader('Cache-Control', 'no-cache');
+        },
+      })
+    );
     app.get(/^\/(?!api\/|uploads\/|v\/|robots\.txt|og-default\.png).*/, (req, res, next) => {
       if (req.method !== 'GET') return next();
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

@@ -25,6 +25,7 @@ const {
   markReminded,
   revokeLink,
   regenerateLink,
+  searchSuggestions,
 } = require('../services/invoice.service');
 
 const router = express.Router();
@@ -97,6 +98,7 @@ const listQuerySchema = z.object({
 });
 
 const statsQuerySchema = z.object({ month: z.string().regex(/^\d{4}-\d{2}$/).optional() });
+const suggestionsQuerySchema = z.object({ q: z.string().max(80).optional().default('') });
 
 const paymentSchema = z
   .object({
@@ -130,6 +132,16 @@ router.get(
   asyncHandler(async (req, res) => {
     const stats = await getStats(req.user, req.query.month);
     res.json(stats);
+  })
+);
+
+/* GET /api/v1/invoices/suggestions?q= — typo-tolerant search suggestions ("Did you mean …?") */
+router.get(
+  '/suggestions',
+  validate({ query: suggestionsQuerySchema }),
+  asyncHandler(async (req, res) => {
+    const suggestions = await searchSuggestions(req.user, req.query.q);
+    res.json({ suggestions });
   })
 );
 

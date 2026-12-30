@@ -59,23 +59,37 @@ function removeLocalUpload(url) {
  * - Cloudinary configured → uploads WebP buffer to CLOUDINARY_FOLDER/business/<id>/<kind>
  * - Not configured (local dev/tests) → writes to local uploads/ and returns /uploads/<uuid>.webp
  */
+function errText(err) {
+  return (err && (err.message || (err.error && err.error.message) || err.status)) || String(err);
+}
+
+function uploadToCloudinary(publicId, buffer) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { public_id: publicId, overwrite: true, invalidate: true, resource_type: 'image', format: 'webp' },
+      (err, res) => (err ? reject(err) : resolve(res))
+    );
+    stream.end(buffer);
+  });
+}
+
 async function uploadBusinessImage({ businessId, kind, buffer }) {
   if (ensureCloudinaryConfig()) {
     const publicId = businessMediaPublicId(businessId, kind);
-    try {
-      const result = await new Promise((resolve, reject) => {
-        const stream = cloudinary.uploader.upload_stream(
-          { public_id: publicId, overwrite: true, invalidate: true, resource_type: 'image', format: 'webp' },
-          (err, res) => (err ? reject(err) : resolve(res))
-        );
-        stream.end(buffer);
-      });
-      if (!result || !result.secure_url) throw new Error('Cloudinary did not return a secure URL');
-      return { url: result.secure_url, provider: 'cloudinary', publicId };
-    } catch (err) {
-      console.error('[storage] Cloudinary upload failed:', err.message);
-      throw new AppError(500, 'UPLOAD_FAILED', 'We could not save that image to cloud storage. Please try again.');
+    let lastErr = null;
+    // One retry absorbs transient Cloudinary/network timeouts.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const result = await uploadToCloudinary(publicId, buffer);
+        if (!result || !result.secure_url) throw new Error('Cloudinary did not return a secure URL');
+        return { url: result.secure_url, provider: 'cloudinary', publicId };
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) await new Promise((r) => setTimeout(r, 600));
+      }
     }
+    console.error('[storage] Cloudinary upload failed:', errText(lastErr));
+    throw new AppError(500, 'UPLOAD_FAILED', 'We could not save that image to cloud storage. Please try again.');
   }
 
   const dir = uploadsDir();
@@ -91,13 +105,18 @@ async function uploadBusinessImage({ businessId, kind, buffer }) {
 async function deleteBusinessImage({ businessId, kind, url }) {
   if (typeof url === 'string' && url.startsWith('/uploads/')) removeLocalUpload(url);
   if (ensureCloudinaryConfig() && businessId) {
-    try {
-      await cloudinary.uploader.destroy(businessMediaPublicId(businessId, kind), {
-        invalidate: true,
-        resource_type: 'image',
-      });
-    } catch (err) {
-      console.warn('[storage] Cloudinary delete failed:', err.message);
+    const publicId = businessMediaPublicId(businessId, kind);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await cloudinary.uploader.destroy(publicId, { invalidate: true, resource_type: 'image' });
+        return;
+      } catch (err) {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        console.warn('[storage] Cloudinary delete failed:', errText(err));
+      }
     }
   }
 }
