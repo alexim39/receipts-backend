@@ -1,6 +1,4 @@
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
 const User = require('../models/User');
@@ -12,6 +10,7 @@ const { validate } = require('../middleware/validate');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { safeUser } = require('../utils/user');
+const { removeBusinessImages } = require('../utils/storage');
 const { normalizePhone, maskPhone } = require('../utils/phone');
 const { issueOtp, verifyOtp } = require('../utils/otp');
 const { issueSession, revokeAllForUser } = require('../utils/tokens');
@@ -58,21 +57,6 @@ const changePhoneRequestSchema = z.object({
 });
 const changePhoneVerifySchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code') });
 const deleteSchema = z.object({ password: z.string().min(1, 'Enter your password to confirm') });
-
-function uploadsDir() {
-  return path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '..', 'uploads'));
-}
-
-function removeLocalUpload(url) {
-  if (typeof url !== 'string' || !url.startsWith('/uploads/')) return;
-  const file = path.basename(url);
-  if (!file || file.includes('..')) return;
-  try {
-    fs.unlinkSync(path.join(uploadsDir(), file));
-  } catch (err) {
-    /* best effort */
-  }
-}
 
 /* PATCH /api/v1/users/me */
 router.patch(
@@ -217,11 +201,6 @@ router.delete(
     }
 
     const business = await BusinessProfile.findOne({ userId: user._id });
-    const uploadUrls = [];
-    if (business) {
-      if (business.logoUrl) uploadUrls.push(business.logoUrl);
-      if (business.stampOrSignatureUrl) uploadUrls.push(business.stampOrSignatureUrl);
-    }
 
     await Promise.all([
       Invoice.deleteMany({ userId: user._id }),
@@ -231,7 +210,8 @@ router.delete(
       User.deleteOne({ _id: user._id }),
     ]);
 
-    for (const url of uploadUrls) removeLocalUpload(url);
+    // Remove uploaded logo + stamp/signature from Cloudinary (or legacy local uploads).
+    if (business) await removeBusinessImages(business);
 
     res.json({ deleted: true });
   })

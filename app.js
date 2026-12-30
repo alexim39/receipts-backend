@@ -100,7 +100,19 @@ function createApp() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+  // Allow receipt images from Cloudinary (business logos, stamps/signatures) under the strict CSP.
+  const cspDefaults = helmet.contentSecurityPolicy.getDefaultDirectives();
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+      contentSecurityPolicy: {
+        directives: {
+          ...cspDefaults,
+          'img-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
+        },
+      },
+    })
+  );
   app.use(cors({ origin: corsOrigin() }));
   app.use(compression());
 

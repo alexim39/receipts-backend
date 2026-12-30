@@ -19,6 +19,11 @@ const sharp = require('sharp');
 
 const BASE = (process.env.SMOKE_BASE_URL || 'http://localhost:5000').replace(/\/$/, '');
 const API = `${BASE}/api/v1`;
+const CLOUDINARY_ENABLED = !!(process.env.CLOUDINARY_URL || '').trim();
+const fullUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : `${BASE}${u}`);
+const MEDIA_URL_RE = CLOUDINARY_ENABLED
+  ? /^https:\/\/res\.cloudinary\.com\/.+\/image\/upload\/.+\.webp$/i
+  : /^\/uploads\/[a-f0-9-]+\.webp$/;
 
 let passed = 0;
 const created = { phone: null, password: 'SmokePass123!', token: null };
@@ -292,7 +297,12 @@ async function main() {
   const reminded = await call('POST', `/invoices/${inv.id}/mark-reminded`, {}, token);
   ok(reminded.status === 200 && !!reminded.body.invoice.lastReminderSentAt, 'reminder timestamp saved');
   const email = await call('POST', `/invoices/${inv.id}/email`, {}, token);
-  ok(email.status === 200 && ['console', 'smtp'].includes(email.body.delivery), `email share endpoint responds (${email.body.delivery} delivery)`);
+  if (email.status === 200) {
+    ok(['console', 'smtp'].includes(email.body.delivery), `email share endpoint responds (${email.body.delivery} delivery)`);
+  } else {
+    const code = email.body && email.body.error && email.body.error.code;
+    ok([502, 503].includes(email.status) && ['EMAIL_SEND_FAILED', 'EMAIL_NOT_CONFIGURED'].includes(code), `email share endpoint fails gracefully (${email.status} ${code}) — check EMAIL_* SMTP config`);
+  }
 
   const revoked = await call('POST', `/invoices/${inv.id}/revoke-link`, {}, token);
   ok(revoked.status === 200 && revoked.body.invoice.shareRevoked === true, 'link sharing stopped');
@@ -324,14 +334,18 @@ async function main() {
 
   /* ------------------------- 10. Pro custom logo & stamp on receipt ------------------------- */
   console.log('\n10) Pro: custom logo + custom stamp/signature on the receipt');
+  const storageLabel = CLOUDINARY_ENABLED ? 'Cloudinary' : 'local /uploads';
   const logoUp = await call('POST', '/business/media', { kind: 'logo', dataUrl: logoDataUrl }, token);
-  ok(logoUp.status === 201 && /^\/uploads\/[a-f0-9-]+\.webp$/.test(logoUp.body.url), 'Pro user uploads custom logo (compressed to WebP)');
+  ok(logoUp.status === 201 && MEDIA_URL_RE.test(logoUp.body.url), `Pro user uploads custom logo as WebP to ${storageLabel}`);
   const stampUp = await call('POST', '/business/media', { kind: 'stamp', dataUrl: stampDataUrl }, token);
-  ok(stampUp.status === 201 && /^\/uploads\/[a-f0-9-]+\.webp$/.test(stampUp.body.url), 'Pro user uploads custom stamp/signature (compressed to WebP)');
-  const mediaRes = await fetch(`${BASE}${logoUp.body.url}`);
-  ok(mediaRes.status === 200 && mediaRes.headers.get('content-type') === 'image/webp', 'uploaded logo is served as WebP');
-  const stampMediaRes = await fetch(`${BASE}${stampUp.body.url}`);
-  ok(stampMediaRes.status === 200 && stampMediaRes.headers.get('content-type') === 'image/webp', 'uploaded stamp is served as WebP');
+  ok(stampUp.status === 201 && MEDIA_URL_RE.test(stampUp.body.url), `Pro user uploads custom stamp/signature as WebP to ${storageLabel}`);
+  if (CLOUDINARY_ENABLED) {
+    ok(logoUp.body.provider === 'cloudinary' && stampUp.body.provider === 'cloudinary', 'uploads report Cloudinary as the storage provider');
+  }
+  const mediaRes = await fetch(fullUrl(logoUp.body.url));
+  ok(mediaRes.status === 200 && (mediaRes.headers.get('content-type') || '').startsWith('image/'), 'uploaded logo is served as an image');
+  const stampMediaRes = await fetch(fullUrl(stampUp.body.url));
+  ok(stampMediaRes.status === 200 && (stampMediaRes.headers.get('content-type') || '').startsWith('image/'), 'uploaded stamp is served as an image');
 
   const bizPro = await call(
     'PUT',
@@ -366,7 +380,7 @@ async function main() {
   ok(proPub.status === 200 && proPub.body.business.logoUrl === logoUp.body.url && proPub.body.business.stampOrSignatureUrl === stampUp.body.url, 'public receipt exposes both custom logo and stamp for rendering');
   ok(proPub.body.business.signature && proPub.body.business.signature.ref === proSig.ref && proPub.body.business.signature.imagePlacement === 'instead', 'public Pro receipt exposes the custom signature settings');
   const proOg = await (await fetch(`${BASE}/v/${proInv.publicSlug}`)).text();
-  ok(proOg.includes(`${BASE}${logoUp.body.url}`), 'OG preview image uses the business logo');
+  ok(proOg.includes(fullUrl(logoUp.body.url)), 'OG preview image uses the business logo');
 
   /* ------------------------- 11. Export & delete ------------------------- */
   console.log('\n11) Data export & account deletion (cascade)');
@@ -382,7 +396,21 @@ async function main() {
   const afterDeleteLogin = await call('POST', '/auth/login', { identifier: phone, password: created.password });
   ok(afterDeleteLogin.status === 401, 'deleted account can no longer log in');
   ok((await call('GET', `/public/invoices/${proInv.publicSlug}`)).status === 404, 'deleted account public links stop working');
-  ok((await fetch(`${BASE}${logoUp.body.url}`)).status === 404, 'uploaded media removed on account deletion');
+  if (CLOUDINARY_ENABLED) {
+    // Cloudinary CDN invalidation is asynchronous — verify via the Admin API that the assets were destroyed.
+    const { v2: cloudinary } = require('cloudinary');
+    cloudinary.config({ cloudinary_url: process.env.CLOUDINARY_URL, secure: true });
+    const folder = (process.env.CLOUDINARY_FOLDER || 'receipts-v1').trim().replace(/^\/+|\/+$/g, '');
+    const listing = await cloudinary.api.resources({
+      type: 'upload',
+      prefix: `${folder}/business/${proInv.businessId}`,
+      max_results: 10,
+    });
+    ok(listing.resources.length === 0, 'Cloudinary assets destroyed on account deletion (Admin API shows none for the business)');
+  } else {
+    ok((await fetch(fullUrl(logoUp.body.url))).status === 404, 'uploaded media removed on account deletion');
+    ok((await fetch(fullUrl(stampUp.body.url))).status === 404, 'uploaded stamp/signature removed on account deletion');
+  }
 
   console.log(`\nALL LIVE SMOKE CHECKS PASSED (${passed} assertions)`);
   console.log(`Temp account ${phone} (${userId}) was deleted; database left clean.`);

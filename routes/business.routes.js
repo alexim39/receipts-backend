@@ -1,7 +1,4 @@
 const express = require('express');
-const fs = require('fs');
-const path = require('path');
-const crypto = require('crypto');
 const sharp = require('sharp');
 const { z } = require('zod');
 const BusinessProfile = require('../models/BusinessProfile');
@@ -10,6 +7,7 @@ const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { normalizePhone } = require('../utils/phone');
 const { businessJson } = require('../utils/signature');
+const { uploadBusinessImage, deleteBusinessImage, removeLocalUpload } = require('../utils/storage');
 const {
   CURRENCY_CODES,
   LAYOUT_STYLES,
@@ -21,23 +19,6 @@ const {
 } = require('../utils/constants');
 
 const router = express.Router();
-
-function uploadsDir() {
-  const dir = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, '..', 'uploads'));
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-function removeLocalUpload(url) {
-  if (typeof url !== 'string' || !url.startsWith('/uploads/')) return;
-  const file = path.basename(url);
-  if (!file || file.includes('..')) return;
-  try {
-    fs.unlinkSync(path.join(uploadsDir(), file));
-  } catch (err) {
-    /* best effort */
-  }
-}
 
 const phoneListItem = z
   .string()
@@ -341,22 +322,17 @@ router.post(
       throw new AppError(500, 'UPLOAD_FAILED', 'We could not process that image. Please try another photo.');
     }
 
-    const dir = uploadsDir();
-    const filename = `${crypto.randomUUID()}.webp`;
-    try {
-      fs.writeFileSync(path.join(dir, filename), processed);
-    } catch (err) {
-      console.error('[media] write failed:', err.message);
-      throw new AppError(500, 'UPLOAD_FAILED', 'We could not save that image. Please try again.');
-    }
+    // Store on Cloudinary when configured (CLOUDINARY_URL); local /uploads fallback otherwise.
+    const uploaded = await uploadBusinessImage({ businessId: business._id, kind, buffer: processed });
 
     const field = kind === 'logo' ? 'logoUrl' : 'stampOrSignatureUrl';
     const oldUrl = business[field];
-    business[field] = `/uploads/${filename}`;
+    business[field] = uploaded.url;
     await business.save();
+    // Cloudinary re-uploads overwrite the same public id; legacy local files are removed.
     if (oldUrl && oldUrl !== business[field]) removeLocalUpload(oldUrl);
 
-    res.status(201).json({ kind, url: business[field], size: processed.length });
+    res.status(201).json({ kind, url: business[field], size: processed.length, provider: uploaded.provider });
   })
 );
 
@@ -367,11 +343,12 @@ router.delete(
   asyncHandler(async (req, res) => {
     const business = await BusinessProfile.findOne({ userId: req.user._id });
     if (!business) throw new AppError(404, 'NOT_FOUND', 'We could not find your business profile.');
-    const field = req.params.kind === 'logo' ? 'logoUrl' : 'stampOrSignatureUrl';
+    const kind = req.params.kind;
+    const field = kind === 'logo' ? 'logoUrl' : 'stampOrSignatureUrl';
     const oldUrl = business[field];
     business[field] = null;
     await business.save();
-    if (oldUrl) removeLocalUpload(oldUrl);
+    if (oldUrl) await deleteBusinessImage({ businessId: business._id, kind, url: oldUrl });
     res.json({ business: businessJson(req.user, business) });
   })
 );

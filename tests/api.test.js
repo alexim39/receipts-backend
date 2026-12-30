@@ -11,6 +11,11 @@ process.env.CLIENT_URL = 'http://localhost:4200';
 process.env.SUPPORT_WHATSAPP = '2348000000000';
 process.env.PRO_PRICE_NGN = '2500';
 process.env.PAYSTACK_SECRET_KEY = 'sk_test_receipt_online';
+// Keep tests self-contained: use the local /uploads fallback instead of the real Cloudinary account.
+process.env.CLOUDINARY_URL = '';
+// Disable real SMTP (EMAIL_* loaded from .env) so email-sharing tests exercise the console fallback.
+process.env.SMTP_HOST = '';
+process.env.EMAIL_HOST = '';
 
 let app;
 let mongo;

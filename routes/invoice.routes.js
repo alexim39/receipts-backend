@@ -277,7 +277,13 @@ router.post(
       throw new AppError(503, 'EMAIL_NOT_CONFIGURED', "Email isn't set up yet — please use WhatsApp or Copy Link instead.");
     }
     const content = emailContent(invoice);
-    const result = await sendMail({ to, subject: content.subject, text: content.text, html: content.html });
+    let result;
+    try {
+      result = await sendMail({ to, subject: content.subject, text: content.text, html: content.html });
+    } catch (err) {
+      console.error('[email] send failed:', err.message);
+      throw new AppError(502, 'EMAIL_SEND_FAILED', "We couldn't send the email right now. Please try WhatsApp or Copy link instead.");
+    }
     res.json({ delivery: result.delivery });
   })
 );

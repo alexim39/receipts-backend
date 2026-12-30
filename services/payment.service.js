@@ -5,13 +5,18 @@ const { activatePro } = require('./plan.service');
 const { AppError } = require('../utils/AppError');
 const { proPriceMinor, proPriceNgn, clientUrl, PRO_PERIOD_DAYS } = require('../utils/constants');
 
+/** Paystack secret key — accepts both PAYSTACK_SECRET_KEY and the legacy PAYSTACKTOKEN name. */
+function paystackKey() {
+  return (process.env.PAYSTACK_SECRET_KEY || process.env.PAYSTACKTOKEN || '').trim();
+}
+
 function paystackConfigured() {
-  return !!process.env.PAYSTACK_SECRET_KEY;
+  return !!paystackKey();
 }
 
 function paystackHeaders() {
   return {
-    Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}`,
+    Authorization: `Bearer ${paystackKey()}`,
     'Content-Type': 'application/json',
   };
 }
@@ -73,7 +78,7 @@ async function verifyUpgrade(user, reference) {
   let response;
   try {
     response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
-      headers: { Authorization: `Bearer ${process.env.PAYSTACK_SECRET_KEY}` },
+      headers: { Authorization: `Bearer ${paystackKey()}` },
     });
   } catch (err) {
     console.error('[paystack] verify network error:', err.message);
@@ -99,7 +104,7 @@ async function verifyUpgrade(user, reference) {
 
 function verifyWebhookSignature(rawBody, signature) {
   if (!paystackConfigured() || !signature || !rawBody) return false;
-  const expected = crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(rawBody).digest('hex');
+  const expected = crypto.createHmac('sha512', paystackKey()).update(rawBody).digest('hex');
   const a = Buffer.from(String(signature));
   const b = Buffer.from(expected);
   if (a.length !== b.length) return false;

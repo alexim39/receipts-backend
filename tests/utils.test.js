@@ -1,4 +1,8 @@
 import { describe, it, expect } from 'vitest';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import storage from '../utils/storage.js';
 import money from '../utils/money.js';
 import words from '../utils/words.js';
 import phone from '../utils/phone.js';
@@ -176,5 +180,45 @@ describe('OG meta injection', () => {
     expect(meta.description).toContain('50,000.00');
     expect(meta.image).toBe('http://localhost:4200/uploads/logo.webp');
     expect(meta.url).toBe('http://localhost:4200/v/abcdEFGH12');
+  });
+});
+
+describe('media storage (Cloudinary + local fallback)', () => {
+  it('builds deterministic Cloudinary public ids under CLOUDINARY_FOLDER', () => {
+    const prev = process.env.CLOUDINARY_FOLDER;
+    try {
+      process.env.CLOUDINARY_FOLDER = 'receipts-v1';
+      expect(storage.businessMediaPublicId('abc123', 'logo')).toBe('receipts-v1/business/abc123/logo');
+      expect(storage.businessMediaPublicId('abc123', 'stamp')).toBe('receipts-v1/business/abc123/stamp');
+      process.env.CLOUDINARY_FOLDER = 'custom-folder/';
+      expect(storage.businessMediaPublicId('biz1', 'logo')).toBe('custom-folder/business/biz1/logo');
+    } finally {
+      if (prev === undefined) delete process.env.CLOUDINARY_FOLDER;
+      else process.env.CLOUDINARY_FOLDER = prev;
+    }
+  });
+
+  it('falls back to local /uploads storage when CLOUDINARY_URL is not configured', async () => {
+    const prevUrl = process.env.CLOUDINARY_URL;
+    const prevDir = process.env.UPLOAD_DIR;
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ro-storage-'));
+    try {
+      process.env.CLOUDINARY_URL = '';
+      process.env.UPLOAD_DIR = tmp;
+      expect(storage.isCloudinaryEnabled()).toBe(false);
+      const uploaded = await storage.uploadBusinessImage({ businessId: 'biz1', kind: 'logo', buffer: Buffer.from('fake-webp') });
+      expect(uploaded.provider).toBe('local');
+      expect(uploaded.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
+      const file = path.join(tmp, path.basename(uploaded.url));
+      expect(fs.existsSync(file)).toBe(true);
+      await storage.deleteBusinessImage({ businessId: 'biz1', kind: 'logo', url: uploaded.url });
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      if (prevUrl === undefined) delete process.env.CLOUDINARY_URL;
+      else process.env.CLOUDINARY_URL = prevUrl;
+      if (prevDir === undefined) delete process.env.UPLOAD_DIR;
+      else process.env.UPLOAD_DIR = prevDir;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

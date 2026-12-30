@@ -1,21 +1,41 @@
 const nodemailer = require('nodemailer');
 
 let transporter = null;
+let transporterKey = null;
+
+/**
+ * SMTP configuration. Supports both SMTP_* and EMAIL_* env names:
+ *   SMTP_HOST | EMAIL_HOST, SMTP_PORT | EMAIL_PORT (587 default; 465 → TLS),
+ *   SMTP_USER | EMAIL_USER, SMTP_PASS | EMAIL_PASS, SMTP_FROM | EMAIL_FROM.
+ */
+function smtpConfig() {
+  const host = (process.env.SMTP_HOST || process.env.EMAIL_HOST || '').trim();
+  const user = (process.env.SMTP_USER || process.env.EMAIL_USER || '').trim();
+  const pass = process.env.SMTP_PASS || process.env.EMAIL_PASS || '';
+  const port = Number(process.env.SMTP_PORT || process.env.EMAIL_PORT || 587);
+  const secureFlag = String(process.env.SMTP_SECURE || '').toLowerCase();
+  const secure = secureFlag ? secureFlag === 'true' : port === 465;
+  const from = (process.env.SMTP_FROM || process.env.EMAIL_FROM || user || '').trim();
+  return { host, user, pass, port, secure, from };
+}
 
 function smtpConfigured() {
-  return !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+  const cfg = smtpConfig();
+  return !!(cfg.host && cfg.user && cfg.pass);
 }
 
 function getTransporter() {
   if (!smtpConfigured()) return null;
-  if (!transporter) {
-    const port = Number(process.env.SMTP_PORT || 587);
+  const cfg = smtpConfig();
+  const key = JSON.stringify({ host: cfg.host, port: cfg.port, user: cfg.user, passLength: cfg.pass.length });
+  if (!transporter || transporterKey !== key) {
     transporter = nodemailer.createTransport({
-      host: process.env.SMTP_HOST,
-      port,
-      secure: port === 465,
-      auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.secure,
+      auth: { user: cfg.user, pass: cfg.pass },
     });
+    transporterKey = key;
   }
   return transporter;
 }
@@ -27,12 +47,24 @@ function getTransporter() {
 async function sendMail({ to, subject, text, html }) {
   if (smtpConfigured()) {
     const t = getTransporter();
-    const from = process.env.SMTP_FROM || process.env.SMTP_USER;
-    await t.sendMail({ from, to, subject, text, html });
+    const cfg = smtpConfig();
+    await t.sendMail({ from: cfg.from || cfg.user, to, subject, text, html });
     return { delivery: 'smtp' };
   }
   console.log(`[email:console] to=${to} subject=${subject}\n${text}`);
   return { delivery: 'console' };
 }
 
-module.exports = { sendMail, smtpConfigured };
+/** Optional connectivity check used when verifying mail configuration. */
+async function verifySmtp() {
+  if (!smtpConfigured()) return { ok: false, reason: 'SMTP not configured' };
+  const cfg = smtpConfig();
+  try {
+    await getTransporter().verify();
+    return { ok: true, host: cfg.host, port: cfg.port, secure: cfg.secure };
+  } catch (err) {
+    return { ok: false, host: cfg.host, port: cfg.port, secure: cfg.secure, reason: err.message };
+  }
+}
+
+module.exports = { sendMail, smtpConfigured, smtpConfig, verifySmtp };
