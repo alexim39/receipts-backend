@@ -37,6 +37,7 @@ let BusinessProfile;
 let Invoice;
 let ReminderLog;
 let processAutomatedReminders;
+let frontendDistDir;
 let pdfModule;
 
 const TINY_PNG_BASE64 =
@@ -59,6 +60,7 @@ beforeAll(async () => {
   Invoice = mongoose.model('Invoice');
   ReminderLog = mongoose.model('ReminderLog');
   processAutomatedReminders = mod.processAutomatedReminders;
+  frontendDistDir = mod.frontendDistDir;
   pdfModule = mod.pdfService;
 }, 240000);
 
@@ -856,10 +858,95 @@ describe('Account settings, email sharing, export & deletion', () => {
     expect(csp).toMatch(/img-src[^;]*blob:/);
     const robots = await api().get('/robots.txt');
     expect(robots.status).toBe(200);
-    expect(robots.text).toContain('Disallow: /v/');
+    expect(robots.headers['content-type']).toContain('text/plain');
+    expect(robots.text).toContain('User-agent: *');
+    expect(robots.text).toContain('Allow: /');
+    expect(robots.text).toContain('Disallow: /api/');
+    expect(robots.text).toContain('Disallow: /dashboard');
+    expect(robots.text).toContain('Disallow: /settings');
+    expect(robots.text).toContain('Sitemap: http://localhost:4200/sitemap.xml');
+    // Public receipts use noindex (meta + X-Robots-Tag) instead of a robots.txt block so crawlers can read the directive.
+    expect(robots.text).not.toMatch(/^Disallow:\s*\/v\//m);
+    // AI search / answer engines are explicitly welcomed on public pages.
+    expect(robots.text).toContain('User-agent: GPTBot');
+    expect(robots.text).toContain('User-agent: OAI-SearchBot');
+    expect(robots.text).toContain('User-agent: ClaudeBot');
+    expect(robots.text).toContain('User-agent: PerplexityBot');
     const ogImage = await api().get('/og-default.png');
     expect(ogImage.status).toBe(200);
     expect(ogImage.headers['content-type']).toContain('image/png');
+  });
+
+  it('serves sitemap.xml, llms.txt, prerendered HTML, proper 404s and per-receipt OG cards', async () => {
+    const pricing = await api().get('/sitemap.xml');
+    expect(pricing.status).toBe(200);
+    expect(pricing.headers['content-type']).toContain('application/xml');
+    expect(pricing.text).toContain('<urlset');
+    expect(pricing.text).toContain('<loc>http://localhost:4200/</loc>');
+    expect(pricing.text).toContain('<loc>http://localhost:4200/pricing</loc>');
+    expect(pricing.text).toContain('<loc>http://localhost:4200/guides</loc>');
+    expect(pricing.text).toContain('<loc>http://localhost:4200/help</loc>');
+    expect(pricing.text).not.toContain('/v/');
+    // No private app routes in <loc> entries (the screenshot image URL /images/dashboard.webp is fine).
+    expect(pricing.text).not.toMatch(/<loc>[^<]*\/dashboard<\/loc>/);
+    expect(pricing.text).not.toMatch(/<loc>[^<]*\/settings/);
+
+    const llms = await api().get('/llms.txt');
+    expect(llms.status).toBe(200);
+    expect(llms.headers['content-type']).toContain('text/plain');
+    expect(llms.text).toContain('# Receipts.online');
+    expect(llms.text).toContain('## Key facts');
+    expect(llms.text).toContain('## Key pages');
+    expect(llms.text).toContain('14-day Pro trial');
+    expect(llms.text).toContain('Canonical website: http://localhost:4200/');
+    const full = await api().get('/llms-full.txt');
+    expect(full.status).toBe(200);
+    expect(full.text).toContain('## Full guide texts');
+
+    // A receipt page returns noindex headers + readable noscript summary + per-receipt OG card URL.
+    const u = await registerAndVerify();
+    await setupBusiness(u.token, { businessName: 'SEO Test Stores' });
+    const created = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 2, unitPriceMinor: 50000 }], discountMinor: 0 });
+    expect(created.status).toBe(201);
+    const slug = created.body.invoice.publicSlug;
+
+    const ogCard = await api().get(`/og/invoice/${slug}.png`);
+    expect(ogCard.status).toBe(200);
+    expect(ogCard.headers['content-type']).toContain('image/png');
+    expect(ogCard.body.length).toBeGreaterThan(5000);
+    // PNG magic bytes
+    expect(ogCard.body[0]).toBe(0x89);
+    expect(ogCard.body[1]).toBe(0x50);
+    expect((await api().get('/og/invoice/doesnotexist.png')).status).toBe(404);
+
+    const dist = frontendDistDir && frontendDistDir();
+    if (dist) {
+      const receiptPage = await api().get(`/v/${slug}`);
+      expect(receiptPage.status).toBe(200);
+      expect(receiptPage.headers['x-robots-tag']).toContain('noindex');
+      expect(receiptPage.text).toContain(`http://localhost:4200/og/invoice/${slug}.png`);
+      expect(receiptPage.text).toContain('og:image:width');
+      expect(receiptPage.text).toContain('<meta name="robots" content="noindex, nofollow">');
+      expect(receiptPage.text).toContain('<noscript>');
+      expect(receiptPage.text).toContain('SEO Test Stores');
+
+      // Prerendered public home page contains real HTML + JSON-LD (when the frontend has been built with SSG).
+      const home = await api().get('/');
+      expect(home.status).toBe(200);
+      if (home.text.includes('application/ld+json')) {
+        expect(home.text).toContain('"@type":"Organization"');
+        expect(home.text).toContain('FAQPage');
+        // Prerendered pages always declare the canonical production origin (SITE_URL in the frontend).
+        expect(home.text).toContain('rel="canonical" href="https://receipts.online/"');
+      }
+      // Known app routes are served with noindex headers; unknown paths return a real 404.
+      const dash = await api().get('/dashboard');
+      expect(dash.status).toBe(200);
+      expect(dash.headers['x-robots-tag']).toContain('noindex');
+      const missing = await api().get('/this-page-does-not-exist');
+      expect(missing.status).toBe(404);
+      expect(missing.headers['x-robots-tag']).toContain('noindex');
+    }
   });
 });
 

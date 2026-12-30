@@ -403,8 +403,21 @@ async function main() {
   const proPub = await call('GET', `/public/invoices/${proInv.publicSlug}`);
   ok(proPub.status === 200 && proPub.body.business.logoUrl === logoUp.body.url && proPub.body.business.stampOrSignatureUrl === stampUp.body.url, 'public receipt exposes both custom logo and stamp for rendering');
   ok(proPub.body.business.signature && proPub.body.business.signature.ref === proSig.ref && proPub.body.business.signature.imagePlacement === 'instead', 'public Pro receipt exposes the custom signature settings');
-  const proOg = await (await fetch(`${BASE}/v/${proInv.publicSlug}`)).text();
-  ok(proOg.includes(fullUrl(logoUp.body.url)), 'OG preview image uses the business logo');
+  const proOgRes = await fetch(`${BASE}/v/${proInv.publicSlug}`);
+  const proOg = await proOgRes.text();
+  ok(
+    proOg.includes(`/og/invoice/${proInv.publicSlug}.png`) && proOg.includes('og:image:width') && proOg.includes('noindex, nofollow') && (proOgRes.headers.get('x-robots-tag') || '').includes('noindex'),
+    'receipt page sends noindex (meta + header) and a generated 1200x630 OG card URL'
+  );
+  ok(proOg.includes('<noscript>') && proOg.includes('Adeola Fashion &amp; Fabrics'), 'receipt HTML includes a readable noscript summary for non-JS crawlers');
+  const ogCardRes = await fetch(`${BASE}/og/invoice/${proInv.publicSlug}.png`);
+  ok(ogCardRes.status === 200 && (ogCardRes.headers.get('content-type') || '').startsWith('image/png'), 'receipt OG card is served as a PNG image');
+  const smRes = await fetch(`${BASE}/sitemap.xml`);
+  const smText = await smRes.text();
+  ok(smRes.status === 200 && (smRes.headers.get('content-type') || '').includes('xml') && smText.includes('<loc>') && smText.includes('/pricing'), 'sitemap.xml served as XML with public pages');
+  const llmsRes = await fetch(`${BASE}/llms.txt`);
+  const llmsText = await llmsRes.text();
+  ok(llmsRes.status === 200 && (llmsRes.headers.get('content-type') || '').includes('text/plain') && llmsText.includes('# Receipts.online') && llmsText.includes('## Key facts'), 'llms.txt served for AI answer engines');
 
   /* ------------------------- 11. Export & delete ------------------------- */
   console.log('\n11) Data export & account deletion (cascade)');

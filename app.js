@@ -18,6 +18,8 @@ const { requireAuth } = require('./middleware/auth');
 const { clientUrl } = require('./utils/constants');
 const { getPublicState } = require('./services/invoice.service');
 const { buildInvoiceOgMeta, injectOgIntoHtml, escapeHtml } = require('./utils/ogMeta');
+const { renderInvoiceOgCard } = require('./utils/ogCard');
+const seo = require('./utils/seo');
 const { processWebhookEvent, verifyWebhookSignature, paystackConfigured } = require('./services/payment.service');
 const { smsStatus } = require('./utils/sms');
 const { smtpConfigured } = require('./utils/emailService');
@@ -203,13 +205,46 @@ function createApp() {
       res.sendFile(file);
     })
   );
+  // ---- SEO endpoints: robots.txt, sitemap.xml, llms.txt, verification, IndexNow ----
   app.get('/robots.txt', (req, res) => {
-    res
-      .type('text/plain')
-      .send(
-        'User-agent: *\nAllow: /\nDisallow: /v/\nDisallow: /api/\nDisallow: /admin\nDisallow: /dashboard\nDisallow: /invoices\nDisallow: /settings\n'
-      );
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.type('text/plain').send(seo.robotsTxt());
   });
+  app.get('/sitemap.xml', (req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.type('application/xml').send(seo.sitemapXml(frontendDistDir()));
+  });
+  app.get('/llms.txt', (req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.type('text/plain').send(seo.llmsTxt(frontendDistDir(), false));
+  });
+  app.get('/llms-full.txt', (req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.type('text/plain').send(seo.llmsTxt(frontendDistDir(), true));
+  });
+  const indexNowKey = seo.indexNowKey();
+  if (indexNowKey) {
+    app.get(`/${indexNowKey}.txt`, (req, res) => {
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.type('text/plain').send(indexNowKey);
+    });
+  }
+
+  // Dynamic 1200x630 social card for a public receipt/invoice link.
+  app.get(
+    '/og/invoice/:slug.png',
+    asyncHandler(async (req, res) => {
+      const slug = String(req.params.slug || '').slice(0, 60);
+      const state = await getPublicState(slug);
+      if (state.state !== 'ok') throw new AppError(404, 'NOT_FOUND', 'We could not find that invoice.');
+      const png = await renderInvoiceOgCard(state.invoice);
+      res.setHeader('Content-Type', 'image/png');
+      res.setHeader('Content-Length', String(png.length));
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=600');
+      res.setHeader('X-Robots-Tag', 'noindex');
+      res.send(png);
+    })
+  );
 
   // API v1
   const api = express.Router();
@@ -249,10 +284,14 @@ function createApp() {
       const base = clientUrl();
 
       const renderHtml = (status, meta) => {
-        const indexFile = path.join(distDir, 'index.html');
+        // Use the client-rendered shell (index.csr.html) when SSG is enabled, else index.html.
+        const csrFile = path.join(distDir, 'index.csr.html');
+        const indexFile = fs.existsSync(csrFile) ? csrFile : path.join(distDir, 'index.html');
         const html = fs.readFileSync(indexFile, 'utf8');
         // Dynamic per-link OG HTML must never be cached (status/history changes).
         res.setHeader('Cache-Control', 'no-store');
+        // Public receipts stay out of search results (privacy) — meta + header, not robots.txt block.
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
         res.status(status).type('html').send(injectOgIntoHtml(html, meta));
       };
 
@@ -308,6 +347,9 @@ function createApp() {
     app.use(
       express.static(distDir, {
         index: false,
+        // Never 301-redirect /pricing → /pricing/ for prerendered directories; the fallback below
+        // serves dist/<route>/index.html directly at the canonical (slash-free) URL.
+        redirect: false,
         setHeaders: (res, filePath) => {
           const base = path.basename(filePath);
           const hashed = /-([A-Za-z0-9_-]{8,})\.[a-z0-9]+$/i.test(base) || /^(chunk|main|styles|polyfills|worker)-/i.test(base);
@@ -316,10 +358,54 @@ function createApp() {
         },
       })
     );
-    app.get(/^\/(?!api\/|uploads\/|v\/|admin|robots\.txt|og-default\.png).*/, (req, res, next) => {
+    // Public page delivery:
+    //  - Prerendered (SSG) public pages are served as real HTML: /, /pricing, /about, /help,
+    //    /privacy, /terms, /guides, /guides/:slug (dist/<route>/index.html).
+    //  - Known app routes get the client-rendered shell (index.csr.html) with noindex headers.
+    //  - Unknown paths return a real HTTP 404 (with the SPA shell so Angular can show "Page not found").
+    const distRoot = path.resolve(distDir);
+    const csrPath = path.join(distRoot, fs.existsSync(path.join(distRoot, 'index.csr.html')) ? 'index.csr.html' : 'index.html');
+    const APP_ROUTE_RE = /^\/(?:auth|upgrade|dashboard|settings\/(?:mirror|account)|invoices\/new|invoices\/[^/]+\/edit|print\/invoice)$/;
+    app.get(/^\/(?!api\/|uploads\/|v\/|admin|robots\.txt|sitemap\.xml|llms|og\/|og-default\.png|assets\/).*/, (req, res, next) => {
       if (req.method !== 'GET') return next();
-      res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(distDir, 'index.html'));
+      let clean;
+      try {
+        clean = decodeURIComponent(req.path || '/');
+      } catch {
+        clean = req.path || '/';
+      }
+      clean = clean.replace(/\/+$/, '') || '/';
+      // Missing static files (hashed assets, images, etc.) should 404, not return HTML.
+      if (/\.[a-zA-Z0-9]{1,8}$/.test(clean) && !/\.html$/i.test(clean)) return next();
+
+      // 1) Prerendered public page?
+      const rel = clean.replace(/^\/+/, '');
+      const resolved = path.resolve(distRoot, rel ? rel : '.');
+      const insideDist = resolved === distRoot || resolved.startsWith(distRoot + path.sep);
+      if (insideDist) {
+        const candidates = clean === '/' ? [path.join(distRoot, 'index.html')] : [path.join(resolved, 'index.html'), `${resolved}.html`];
+        const file = candidates.find((f) => fs.existsSync(f) && fs.statSync(f).isFile());
+        if (file) {
+          let html = fs.readFileSync(file, 'utf8');
+          html = seo.injectVerificationMeta(html);
+          res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+          return res.type('html').send(html);
+        }
+      }
+
+      const sendCsr = (status) => {
+        const html = seo.injectNoindexMeta(fs.readFileSync(csrPath, 'utf8'));
+        res.status(status);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        return res.type('html').send(html);
+      };
+
+      // 2) Known app route → client-rendered shell (never indexed).
+      if (APP_ROUTE_RE.test(clean)) return sendCsr(200);
+
+      // 3) Unknown URL → real 404 + client shell (Angular renders the "Page not found" route).
+      return sendCsr(404);
     });
   }
 

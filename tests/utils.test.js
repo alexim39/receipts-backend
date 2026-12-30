@@ -185,8 +185,13 @@ describe('OG meta injection', () => {
     });
     expect(meta.title).toBe('Invoice INV-0007 — Chinedu & Sons');
     expect(meta.description).toContain('50,000.00');
-    expect(meta.image).toBe('http://localhost:4200/uploads/logo.webp');
+    // Shared links use a generated 1200x630 social card (logo + business name + amount + status).
+    expect(meta.image).toBe('http://localhost:4200/og/invoice/abcdEFGH12.png');
+    expect(meta.imageWidth).toBe(1200);
+    expect(meta.imageHeight).toBe(630);
+    expect(meta.imageType).toBe('image/png');
     expect(meta.url).toBe('http://localhost:4200/v/abcdEFGH12');
+    expect(meta.noscript).toContain('Chinedu &amp; Sons');
   });
 });
 

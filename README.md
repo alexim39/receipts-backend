@@ -78,6 +78,18 @@ backend/
 - **Public:** pricing, `GET /public/invoices/:slug` (strict allowlist incl. owner `business.signature` + optional `invoice.customerSignature`), `POST /public/invoices/:slug/claim-payment`, `POST /public/invoices/:slug/signature` (optional customer signature saved to the receipt, `CS-XXXXXXXX` ref)
 - **Payments:** upgrade (Paystack initialize), verify/:reference, dev-upgrade (non-production), webhook (HMAC-SHA512 + dedupe)
 
+## SEO & AI search endpoints (non-API)
+
+- `GET /robots.txt` — dynamic (`utils/seo.js`): allows public pages, blocks `/api/`, `/admin`, `/dashboard`, `/invoices`, `/settings`, `/upgrade`, `/auth`, `/print`; explicit Allow groups for AI search/citation crawlers; `Sitemap:` + `Host:` lines. Public `/v/` links are intentionally **not** disallowed (they carry `noindex, nofollow` meta + `X-Robots-Tag` so crawlers honour the directive).
+- `GET /sitemap.xml` — XML (`application/xml`): `/`, `/pricing`, `/guides`, `/about`, `/help`, `/privacy`, `/terms` + every prerendered guide under `dist/guides/*/index.html`, image entries for the landing screenshots/OG image and each guide's OG card.
+- `GET /llms.txt` and `GET /llms-full.txt` — LLM-friendly Markdown site summary (key facts, Naira pricing from `services/entitlements.js`, page index, guide links; `llms-full` appends full guide text extracted from prerendered HTML).
+- `GET /og/invoice/:slug.png` — generated 1200×630 PNG social card per receipt (`utils/ogCard.js`: business logo or monogram, business name, doc type/number, amount, status; cached in memory, `Cache-Control: public, max-age=300`; 404 for unknown/revoked slugs).
+- `GET /<INDEXNOW_KEY>.txt` — IndexNow key verification file when `INDEXNOW_KEY` (8–128 chars, letters/digits/hyphen) is set; `npm run seo:indexnow` (`scripts/indexnow.js`) submits all public URLs to `api.indexnow.org` (Bing/Copilot, Yandex, Naver, Seznam).
+- **SSG-aware static delivery** — `express.static(distDir, { index: false, redirect: false })`; prerendered public pages (`dist/<route>/index.html`) are served as real HTML with `GOOGLE_SITE_VERIFICATION` / `BING_SITE_VERIFICATION` meta tags injected when those env vars are set; known app routes (`/auth`, `/upgrade`, `/dashboard`, `/settings/*`, `/invoices/new`, `/invoices/:id/edit`, `/print/invoice`) get `index.csr.html` with `X-Robots-Tag: noindex, nofollow` and a rewritten noindex robots meta (canonical removed); unknown paths return **HTTP 404** with the CSR shell.
+- **`/v/:slug` receipts:** dynamic OG/Twitter meta + canonical (`injectOgIntoHtml`), `X-Robots-Tag: noindex, nofollow`, `<noscript>` receipt summary (business, doc number, status, total, up to 25 line items, link) for non-JS crawlers/AI assistants.
+- **Env:** `GOOGLE_SITE_VERIFICATION`, `BING_SITE_VERIFICATION`, `INDEXNOW_KEY` (documented in `.env.example`). No Search Console/Bing accounts exist yet.
+- **Tests:** `tests/api.test.js` covers robots/sitemap/llms/OG card/noindex headers/404s/prerendered HTML; `tests/utils.test.js` covers OG meta/card fields.
+
 ## Locked behaviours
 
 - Money is stored as integers in minor units (`*Minor`); the server recomputes totals (line total, fixed discount, exclusive VAT 7.5%, half-up rounding).
