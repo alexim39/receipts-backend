@@ -11,6 +11,7 @@
     "seed": "node scripts/seed.js",
     "smoke:live": "node scripts/live-smoke.js",
     "backfill:signatures": "node scripts/backfill-signatures.js",
+    "backfill:branding": "node scripts/backfill-branding.js",
     "make-pro": "node scripts/make-pro.js",
     "lookup": "node scripts/lookup.js"
   },

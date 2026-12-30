@@ -2,12 +2,13 @@ const express = require('express');
 const sharp = require('sharp');
 const { z } = require('zod');
 const BusinessProfile = require('../models/BusinessProfile');
+const Invoice = require('../models/Invoice');
 const { validate } = require('../middleware/validate');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { normalizePhone } = require('../utils/phone');
-const { businessJson } = require('../utils/signature');
-const { uploadBusinessImage, deleteBusinessImage, removeLocalUpload } = require('../utils/storage');
+const { businessJson, buildSignatureSnapshot } = require('../utils/signature');
+const { uploadBusinessImage, cleanupReplacedMedia } = require('../utils/storage');
 const {
   CURRENCY_CODES,
   LAYOUT_STYLES,
@@ -220,8 +221,14 @@ router.put(
     if (body.stampOrSignatureUrl !== undefined) data.stampOrSignatureUrl = body.stampOrSignatureUrl;
     if (body.savedItems !== undefined) data.savedItems = body.savedItems;
     if (body.savedCustomers !== undefined) data.savedCustomers = savedCustomers;
+    const oldLogo = business ? business.logoUrl || null : null;
+    const oldStamp = business ? business.stampOrSignatureUrl || null : null;
+    const oldSigRaw = business && business.signatureConfig ? business.signatureConfig : null;
+    let signatureChanged = false;
     if (body.signatureConfig !== undefined) {
-      data.signatureConfig = mergeSignatureConfig(business && business.signatureConfig, body.signatureConfig);
+      data.signatureConfig = mergeSignatureConfig(oldSigRaw, body.signatureConfig);
+      const beforeSig = mergeSignatureConfig(oldSigRaw, {});
+      signatureChanged = JSON.stringify(beforeSig) !== JSON.stringify(data.signatureConfig);
     }
 
     if (business) {
@@ -229,6 +236,44 @@ router.put(
       await business.save();
     } else {
       business = await BusinessProfile.create({ userId: req.user._id, ...data });
+    }
+
+    // ---- Keep existing invoices' branding in sync + clean up replaced media ----
+    const newLogo = business.logoUrl || null;
+    const newStamp = business.stampOrSignatureUrl || null;
+    if (business && (oldLogo !== newLogo || oldStamp !== newStamp)) {
+      const snapshotSet = {};
+      if (oldLogo !== newLogo) snapshotSet['businessSnapshot.logoUrl'] = newLogo;
+      if (oldStamp !== newStamp) snapshotSet['businessSnapshot.stampOrSignatureUrl'] = newStamp;
+      await Invoice.updateMany({ businessId: business._id, isDraft: false }, { $set: snapshotSet });
+      if (oldLogo !== newLogo) await cleanupReplacedMedia({ oldUrl: oldLogo, newUrl: newLogo });
+      if (oldStamp !== newStamp) await cleanupReplacedMedia({ oldUrl: oldStamp, newUrl: newStamp });
+    }
+    if (business && signatureChanged) {
+      // Signature details changed → refresh the frozen signature on existing invoices,
+      // keeping each invoice's original signed timestamp.
+      const invoices = await Invoice.find({ businessId: business._id, isDraft: false })
+        .select('_id invoiceNumber grandTotalMinor finalizedAt businessSnapshot.signature')
+        .lean();
+      const ops = invoices.map((inv) => {
+        const prevSignedAt = inv.businessSnapshot && inv.businessSnapshot.signature && inv.businessSnapshot.signature.signedAt;
+        const signedAt = prevSignedAt ? new Date(prevSignedAt) : inv.finalizedAt || new Date();
+        return {
+          updateOne: {
+            filter: { _id: inv._id },
+            update: {
+              $set: {
+                'businessSnapshot.signature': buildSignatureSnapshot(req.user, business, {
+                  invoiceNumber: inv.invoiceNumber,
+                  grandTotalMinor: inv.grandTotalMinor || 0,
+                  finalizedAt: signedAt,
+                }),
+              },
+            },
+          },
+        };
+      });
+      if (ops.length) await Invoice.bulkWrite(ops);
     }
 
     if (body.onboardingCompleted !== undefined) {
@@ -329,8 +374,16 @@ router.post(
     const oldUrl = business[field];
     business[field] = uploaded.url;
     await business.save();
-    // Cloudinary re-uploads overwrite the same public id; legacy local files are removed.
-    if (oldUrl && oldUrl !== business[field]) removeLocalUpload(oldUrl);
+    // Clean up the previous file when it lived at a different storage location
+    // (re-uploads to the same deterministic Cloudinary public id overwrite in place).
+    if (oldUrl && oldUrl !== business[field]) {
+      await cleanupReplacedMedia({ oldUrl, newUrl: business[field] });
+    }
+    // Existing invoices (public links, PDFs, previews) show the new branding too.
+    await Invoice.updateMany(
+      { businessId: business._id, isDraft: false },
+      { $set: { [`businessSnapshot.${field}`]: business[field] } }
+    );
 
     res.status(201).json({ kind, url: business[field], size: processed.length, provider: uploaded.provider });
   })
@@ -348,7 +401,10 @@ router.delete(
     const oldUrl = business[field];
     business[field] = null;
     await business.save();
-    if (oldUrl) await deleteBusinessImage({ businessId: business._id, kind, url: oldUrl });
+    // Delete the stored file (Cloudinary or local) so nothing redundant stays in storage.
+    if (oldUrl) await cleanupReplacedMedia({ oldUrl, newUrl: null });
+    // Existing invoices stop showing the removed image too.
+    await Invoice.updateMany({ businessId: business._id, isDraft: false }, { $set: { [`businessSnapshot.${field}`]: null } });
     res.json({ business: businessJson(req.user, business) });
   })
 );

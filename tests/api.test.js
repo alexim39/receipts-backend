@@ -926,10 +926,12 @@ describe('Digital signatures', () => {
     const inv3 = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
     expect(inv3.body.invoice.businessSnapshot.signature.enabled).toBe(false);
 
-    // Already-issued invoices keep their frozen signature even after settings change
+    // Branding sync: already-issued invoices reflect the latest signature settings
+    // (so the owner's signature never looks stale on older receipts/PDFs).
     const fetched = await api().get(`/api/v1/invoices/${inv1.body.invoice.id}`).set(auth(u.token));
     expect(fetched.body.invoice.businessSnapshot.signature.displayName).toBe('C. Okafor');
-    expect(fetched.body.invoice.businessSnapshot.signature.email).toBe('');
+    expect(fetched.body.invoice.businessSnapshot.signature.email).toBe('hello@signer.ng');
+    expect(fetched.body.invoice.businessSnapshot.signature.enabled).toBe(false);
   });
 
   it('accepts an optional customer signature only when the customer saves it to the receipt', async () => {
@@ -998,5 +1000,61 @@ describe('Search suggestions (typo-tolerant)', () => {
     const other = await registerAndVerify();
     const otherRes = await api().get('/api/v1/invoices/suggestions').query({ q: 'adeola furnitur' }).set(auth(other.token));
     expect(otherRes.body.suggestions).toEqual([]);
+  });
+});
+
+describe('Branding propagation & media cleanup', () => {
+  it('shows uploaded logo/stamp/signature details on already-issued invoices and deletes stored files when removed', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    const created = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    const invId = created.body.invoice.id;
+    const slug = created.body.invoice.publicSlug;
+    expect(created.body.invoice.businessSnapshot.logoUrl).toBeNull();
+    expect(created.body.invoice.businessSnapshot.stampOrSignatureUrl).toBeNull();
+
+    await api().post('/api/v1/payments/dev-upgrade').set(auth(u.token));
+    const logo = await api().post('/api/v1/business/media').set(auth(u.token)).send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(logo.status).toBe(201);
+    const logoUrl = logo.body.url;
+    const stamp = await api().post('/api/v1/business/media').set(auth(u.token)).send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(stamp.status).toBe(201);
+    const stampUrl = stamp.body.url;
+
+    // Existing invoice + public link immediately carry the new branding
+    const after = await api().get(`/api/v1/invoices/${invId}`).set(auth(u.token));
+    expect(after.body.invoice.businessSnapshot.logoUrl).toBe(logoUrl);
+    expect(after.body.invoice.businessSnapshot.stampOrSignatureUrl).toBe(stampUrl);
+    const pub = await api().get(`/api/v1/public/invoices/${slug}`);
+    expect(pub.body.business.logoUrl).toBe(logoUrl);
+    expect(pub.body.business.stampOrSignatureUrl).toBe(stampUrl);
+
+    // Removing the logo destroys its stored file and clears it from existing invoices
+    const del = await api().delete('/api/v1/business/media/logo').set(auth(u.token));
+    expect(del.status).toBe(200);
+    expect(del.body.business.logoUrl).toBeNull();
+    const afterDel = await api().get(`/api/v1/invoices/${invId}`).set(auth(u.token));
+    expect(afterDel.body.invoice.businessSnapshot.logoUrl).toBeNull();
+    expect((await api().get(logoUrl)).status).toBe(404);
+    expect((await api().get(stampUrl)).status).toBe(200);
+
+    // Setting a logo/stamp URL directly through PUT also propagates + clears when replaced by null
+    const putSet = await api().put('/api/v1/business').set(auth(u.token)).send(businessPayload({ logoUrl: stampUrl, stampOrSignatureUrl: stampUrl }));
+    expect(putSet.status).toBe(200);
+    const afterPut = await api().get(`/api/v1/invoices/${invId}`).set(auth(u.token));
+    expect(afterPut.body.invoice.businessSnapshot.logoUrl).toBe(stampUrl);
+    // Replacing the stamp with another upload cleans up the old file at the old URL
+    const putNull = await api().put('/api/v1/business').set(auth(u.token)).send(businessPayload({ logoUrl: null, stampOrSignatureUrl: null }));
+    expect(putNull.status).toBe(200);
+    expect((await api().get(stampUrl)).status).toBe(404);
+
+    // Editing signature details updates the frozen signature on existing invoices
+    const sigPut = await api().put('/api/v1/business').set(auth(u.token)).send(businessPayload({ signatureConfig: { displayName: 'New Signer', title: 'Managing Director', showPhone: false } }));
+    expect(sigPut.status).toBe(200);
+    const afterSig = await api().get(`/api/v1/invoices/${invId}`).set(auth(u.token));
+    expect(afterSig.body.invoice.businessSnapshot.signature.displayName).toBe('New Signer');
+    expect(afterSig.body.invoice.businessSnapshot.signature.title).toBe('Managing Director');
+    expect(afterSig.body.invoice.businessSnapshot.signature.phone).toBe('');
+    expect((await api().get(`/api/v1/public/invoices/${slug}`)).body.business.signature.displayName).toBe('New Signer');
   });
 });

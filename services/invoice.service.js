@@ -699,11 +699,15 @@ function editDistance(a, b) {
 async function searchSuggestions(user, rawQuery) {
   const q = String(rawQuery || '').trim().toLowerCase().slice(0, 60);
   if (!q) return [];
-  const [names, numbers] = await Promise.all([
-    Invoice.distinct('customer.name', { userId: user._id, isDraft: false, isDeleted: false }),
-    Invoice.distinct('invoiceNumber', { userId: user._id, isDraft: false, isDeleted: false }),
-  ]);
-  const candidates = Array.from(new Set([...numbers.filter(Boolean), ...names.filter(Boolean)].map(String))).slice(0, 600);
+  // Bounded sample of the most recent invoices (never scans/returns the whole history).
+  const recent = await Invoice.find({ userId: user._id, isDraft: false, isDeleted: false })
+    .sort({ finalizedAt: -1 })
+    .limit(500)
+    .select('customer.name invoiceNumber')
+    .lean();
+  const names = recent.map((r) => (r.customer && r.customer.name) || '').filter(Boolean);
+  const numbers = recent.map((r) => r.invoiceNumber).filter(Boolean);
+  const candidates = Array.from(new Set([...numbers, ...names].map(String))).slice(0, 600);
   const compactQ = q.replace(/[^a-z0-9]/g, '');
   const scored = [];
   for (const c of candidates) {

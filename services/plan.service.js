@@ -10,6 +10,7 @@ const {
 } = require('../utils/constants');
 const { monthRangeWAT, todayWAT, addDays } = require('../utils/dates');
 const { AppError } = require('../utils/AppError');
+const { purgeOrphanedMedia } = require('../utils/storage');
 
 /** Count finalized (non-draft) invoices created in the current WAT month. */
 async function countMonthlyFinalized(userId, now = new Date()) {
@@ -103,10 +104,21 @@ async function runDailyMaintenance(now = new Date()) {
     dueDate: { $type: 'string', $lte: soon },
   });
 
+  // Delete media files that are no longer referenced by any business profile
+  // (replaced logos/stamps, failed uploads, deleted accounts).
+  let orphanedMediaPurged = 0;
+  try {
+    const media = await purgeOrphanedMedia();
+    orphanedMediaPurged = (media.cloudinaryDeleted || 0) + (media.localDeleted || 0);
+  } catch (err) {
+    console.warn('[maintenance] media purge skipped:', err.message);
+  }
+
   return {
     expiredProPlans: expired.modifiedCount || 0,
     purgedInvoices: purged.deletedCount || 0,
     remindersDue,
+    orphanedMediaPurged,
   };
 }
 
