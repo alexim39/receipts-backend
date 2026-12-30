@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { clientUrl, currencySymbol } = require('./constants');
 const { formatMoney } = require('./money');
 
@@ -14,6 +15,12 @@ function escapeHtml(value) {
   });
 }
 
+function cleanHandle(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  return raw.startsWith('@') ? raw : `@${raw}`;
+}
+
 function buildOgTags({
   title,
   description,
@@ -26,6 +33,10 @@ function buildOgTags({
   siteName = 'Receipts.online',
   robots = 'noindex, nofollow',
   type = 'website',
+  locale = 'en_NG',
+  twitterSite = cleanHandle(process.env.TWITTER_SITE || process.env.SOCIAL_TWITTER_HANDLE || ''),
+  twitterCreator = cleanHandle(process.env.TWITTER_CREATOR || ''),
+  fbAppId = String(process.env.FB_APP_ID || '').trim(),
 }) {
   const tags = [
     `<title>${escapeHtml(title)}</title>`,
@@ -34,16 +45,20 @@ function buildOgTags({
     url ? `<link rel="canonical" href="${escapeHtml(url)}">` : '',
     `<meta property="og:type" content="${escapeHtml(type)}">`,
     `<meta property="og:site_name" content="${escapeHtml(siteName)}">`,
-    `<meta property="og:locale" content="en_NG">`,
+    `<meta property="og:locale" content="${escapeHtml(locale)}">`,
     `<meta property="og:title" content="${escapeHtml(title)}">`,
     `<meta property="og:description" content="${escapeHtml(description)}">`,
     url ? `<meta property="og:url" content="${escapeHtml(url)}">` : '',
     image ? `<meta property="og:image" content="${escapeHtml(image)}">` : '',
-    image && imageAlt ? `<meta property="og:image:alt" content="${escapeHtml(imageAlt)}">` : '',
+    image ? `<meta property="og:image:secure_url" content="${escapeHtml(image)}">` : '',
+    image && imageType ? `<meta property="og:image:type" content="${escapeHtml(imageType)}">` : '',
     image && imageWidth ? `<meta property="og:image:width" content="${escapeHtml(imageWidth)}">` : '',
     image && imageHeight ? `<meta property="og:image:height" content="${escapeHtml(imageHeight)}">` : '',
-    image && imageType ? `<meta property="og:image:type" content="${escapeHtml(imageType)}">` : '',
+    image && imageAlt ? `<meta property="og:image:alt" content="${escapeHtml(imageAlt)}">` : '',
+    fbAppId ? `<meta property="fb:app_id" content="${escapeHtml(fbAppId)}">` : '',
     `<meta name="twitter:card" content="${image ? 'summary_large_image' : 'summary'}">`,
+    twitterSite ? `<meta name="twitter:site" content="${escapeHtml(twitterSite)}">` : '',
+    twitterCreator ? `<meta name="twitter:creator" content="${escapeHtml(twitterCreator)}">` : '',
     `<meta name="twitter:title" content="${escapeHtml(title)}">`,
     `<meta name="twitter:description" content="${escapeHtml(description)}">`,
     image ? `<meta name="twitter:image" content="${escapeHtml(image)}">` : '',
@@ -53,8 +68,9 @@ function buildOgTags({
 }
 
 /**
- * Inject/replace title, description, robots, canonical and social meta tags in an HTML template.
- * Optionally replaces the page <noscript> block (used for readable receipt summaries on /v/:slug).
+ * Inject/replace title, description, robots, canonical and social (Open Graph / Twitter) meta
+ * tags in an HTML template. Optionally replaces the page <noscript> block (readable receipt
+ * summaries for non-JavaScript clients and AI assistants).
  */
 function injectOgIntoHtml(html, options) {
   const source = String(html ?? '');
@@ -62,7 +78,7 @@ function injectOgIntoHtml(html, options) {
   let out = source;
   out = out.replace(/<title>[\s\S]*?<\/title>/i, '');
   out = out.replace(
-    /<meta\s+(?:name|property)=["'](?:description|robots|twitter:[^"']+|og:[^"']+)["'][^>]*>\s*/gi,
+    /<meta\s+(?:name|property)=["'](?:description|robots|twitter:[^"']+|og:[^"']+|fb:app_id)["'][^>]*>\s*/gi,
     ''
   );
   // Remove the template's default canonical and per-route JSON-LD so /v/ pages don't inherit home metadata.
@@ -91,7 +107,31 @@ function absoluteUrl(pathOrUrl, base = clientUrl()) {
 }
 
 /**
- * Build OG metadata for a public invoice document (lean or mongoose doc).
+ * Cache-busting version token for a receipt's OG card. Changes whenever the previewed data
+ * changes (status, amounts, document type/number, business name/logo or invoice update time),
+ * so WhatsApp and other platforms fetch a fresh preview after payments or branding updates.
+ */
+function invoiceOgVersion(invoice) {
+  const snap = invoice.businessSnapshot || {};
+  const iso = (d) => (d ? new Date(d).toISOString() : '');
+  const raw = [
+    invoice.status || '',
+    invoice.grandTotalMinor || 0,
+    invoice.balanceDueMinor || 0,
+    invoice.amountPaidMinor || 0,
+    invoice.documentType || '',
+    invoice.receiptNumber || '',
+    invoice.invoiceNumber || '',
+    snap.businessName || '',
+    snap.logoUrl || '',
+    iso(invoice.updatedAt),
+    iso(invoice.finalizedAt),
+  ].join('|');
+  return crypto.createHash('sha1').update(raw).digest('hex').slice(0, 8);
+}
+
+/**
+ * Build OG/Twitter metadata for a public invoice document (lean or mongoose doc).
  * The preview image is a generated 1200x630 card (see utils/ogCard.js) so shared links
  * look consistent and professional on WhatsApp, X, LinkedIn and Facebook.
  */
@@ -105,20 +145,21 @@ function buildInvoiceOgMeta(invoice) {
   const slug = invoice.publicSlug || '';
   const url = `${clientUrl()}/v/${slug}`;
   const amount = formatMoney(invoice.grandTotalMinor || 0, code);
-  const statusLine = invoice.status === 'PAID'
-    ? 'Paid ✓'
-    : invoice.status === 'PARTIAL'
-      ? `Balance due: ${formatMoney(invoice.balanceDueMinor || 0, code)}`
-      : 'View & download';
+  const balance = formatMoney(invoice.balanceDueMinor || 0, code);
   const title = `${docLabel} ${number} — ${businessName}`;
-  const description = `${amount} · ${statusLine} · Tap to view, download or save your ${docLabel.toLowerCase()}.`;
-  const image = `${clientUrl()}/og/invoice/${slug}.png`;
+  const description =
+    invoice.status === 'PAID'
+      ? `${amount} · Paid ✓ · Tap to view, download or save your ${docLabel.toLowerCase()}.`
+      : invoice.status === 'PARTIAL'
+        ? `${amount} · Balance due ${balance} · Tap to view and pay online.`
+        : `${amount} · Unpaid · Tap to view and pay.`;
+  const image = `${clientUrl()}/og/invoice/${slug}.png?v=${invoiceOgVersion(invoice)}`;
   return {
     title,
     description,
     url,
     image,
-    imageAlt: `${businessName} — ${docLabel} ${number}`,
+    imageAlt: `${businessName} — ${docLabel} ${number} (${amount})`,
     imageWidth: 1200,
     imageHeight: 630,
     imageType: 'image/png',
@@ -174,6 +215,7 @@ module.exports = {
   buildOgTags,
   injectOgIntoHtml,
   absoluteUrl,
+  invoiceOgVersion,
   buildInvoiceOgMeta,
   buildInvoiceNoscript,
   statusLabel,

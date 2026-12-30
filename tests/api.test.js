@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import sharp from 'sharp';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 
 process.env.NODE_ENV = 'test';
@@ -917,6 +918,11 @@ describe('Account settings, email sharing, export & deletion', () => {
     // PNG magic bytes
     expect(ogCard.body[0]).toBe(0x89);
     expect(ogCard.body[1]).toBe(0x50);
+    // WhatsApp/social requirements: 1200x630 PNG, under 300 KB.
+    const cardMeta = await sharp(ogCard.body).metadata();
+    expect(cardMeta.width).toBe(1200);
+    expect(cardMeta.height).toBe(630);
+    expect(ogCard.body.length).toBeLessThan(300 * 1024);
     expect((await api().get('/og/invoice/doesnotexist.png')).status).toBe(404);
 
     const dist = frontendDistDir && frontendDistDir();
@@ -924,11 +930,30 @@ describe('Account settings, email sharing, export & deletion', () => {
       const receiptPage = await api().get(`/v/${slug}`);
       expect(receiptPage.status).toBe(200);
       expect(receiptPage.headers['x-robots-tag']).toContain('noindex');
-      expect(receiptPage.text).toContain(`http://localhost:4200/og/invoice/${slug}.png`);
+      expect(receiptPage.text).toMatch(new RegExp(`http://localhost:4200/og/invoice/${slug}\\.png\\?v=[a-f0-9]{8}`));
+      expect(receiptPage.text).toContain('property="og:image:secure_url"');
       expect(receiptPage.text).toContain('og:image:width');
+      expect(receiptPage.text).toContain('property="og:image:type" content="image/png"');
+      expect(receiptPage.text).toContain('Unpaid');
+      expect(receiptPage.text).toContain('name="twitter:card" content="summary_large_image"');
       expect(receiptPage.text).toContain('<meta name="robots" content="noindex, nofollow">');
       expect(receiptPage.text).toContain('<noscript>');
       expect(receiptPage.text).toContain('SEO Test Stores');
+
+      // Every static OG card shipped to production must be a 1200x630 PNG under 300 KB (WhatsApp guidance).
+      const ogDir = path.join(dist, 'og');
+      if (fs.existsSync(ogDir)) {
+        const cards = fs.readdirSync(ogDir).filter((f) => f.endsWith('.png'));
+        expect(cards.length).toBeGreaterThanOrEqual(10);
+        for (const file of cards) {
+          const full = path.join(ogDir, file);
+          const buf = fs.readFileSync(full);
+          const meta = await sharp(buf).metadata();
+          expect(meta.width, file).toBe(1200);
+          expect(meta.height, file).toBe(630);
+          expect(buf.length, `${file} is ${Math.round(buf.length / 1024)} KB`).toBeLessThan(300 * 1024);
+        }
+      }
 
       // Prerendered public home page contains real HTML + JSON-LD (when the frontend has been built with SSG).
       const home = await api().get('/');
@@ -938,6 +963,15 @@ describe('Account settings, email sharing, export & deletion', () => {
         expect(home.text).toContain('FAQPage');
         // Prerendered pages always declare the canonical production origin (SITE_URL in the frontend).
         expect(home.text).toContain('rel="canonical" href="https://receipts.online/"');
+        // Social sharing tags on static pages: OG + secure URL + dimensions + Twitter large card.
+        expect(home.text).toContain('property="og:image" content="https://receipts.online/og/home.png"');
+        expect(home.text).toContain('property="og:image:secure_url" content="https://receipts.online/og/home.png"');
+        expect(home.text).toContain('property="og:image:width" content="1200"');
+        expect(home.text).toContain('property="og:image:height" content="630"');
+        expect(home.text).toContain('property="og:image:alt"');
+        expect(home.text).toContain('name="twitter:card" content="summary_large_image"');
+        expect(home.text).toContain('name="twitter:image" content="https://receipts.online/og/home.png"');
+        expect(home.text).toContain('name="twitter:image:alt"');
       }
       // Known app routes are served with noindex headers; unknown paths return a real 404.
       const dash = await api().get('/dashboard');

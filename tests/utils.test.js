@@ -20,7 +20,7 @@ const { computeTotals, summarizePayments, formatMoney } = money;
 const { amountToWords } = words;
 const { normalizePhone, toWaMeLink, smsHref, formatLocalPhone } = phone;
 const { todayWAT, monthRangeWAT, isValidDateOnly, addDays, dueState } = dates;
-const { buildOgTags, injectOgIntoHtml, escapeHtml, buildInvoiceOgMeta } = og;
+const { buildOgTags, injectOgIntoHtml, escapeHtml, buildInvoiceOgMeta, invoiceOgVersion } = og;
 
 describe('money (integer minor units)', () => {
   it('computes line totals, subtotal, fixed discount, exclusive VAT with half-up rounding', () => {
@@ -165,33 +165,50 @@ describe('OG meta injection', () => {
     expect(out).toContain('<meta name="robots" content="noindex, nofollow">');
     expect(out).toContain('property="og:title" content="Invoice INV-0001 — &lt;Shop&gt;"');
     expect(out).toContain('property="og:image" content="https://receipts.online/og-default.png"');
+    // Social platforms (LinkedIn/Facebook) also expect og:image:secure_url + dimensions.
+    expect(out).toContain('property="og:image:secure_url" content="https://receipts.online/og-default.png"');
     expect(out).toContain('<app-root></app-root>');
     expect(out.match(/<title>/g).length).toBe(1);
   });
 
-  it('builds invoice OG meta from the frozen business snapshot', () => {
-    const meta = buildInvoiceOgMeta({
+  it('builds invoice OG meta from the frozen business snapshot with a versioned 1200x630 card', () => {
+    const base = {
       documentType: 'INVOICE',
       invoiceNumber: 'INV-0007',
       status: 'UNPAID',
       grandTotalMinor: 5000000,
       balanceDueMinor: 5000000,
+      amountPaidMinor: 0,
       publicSlug: 'abcdEFGH12',
+      updatedAt: '2026-12-30T10:00:00.000Z',
       businessSnapshot: {
         businessName: 'Chinedu & Sons',
         currencyCode: 'NGN',
         logoUrl: '/uploads/logo.webp',
       },
-    });
+    };
+    const meta = buildInvoiceOgMeta(base);
     expect(meta.title).toBe('Invoice INV-0007 — Chinedu & Sons');
     expect(meta.description).toContain('50,000.00');
-    // Shared links use a generated 1200x630 social card (logo + business name + amount + status).
-    expect(meta.image).toBe('http://localhost:4200/og/invoice/abcdEFGH12.png');
+    expect(meta.description).toContain('Unpaid');
+    // Shared links use a generated 1200x630 social card (logo + business name + amount + status)
+    // with a ?v= cache-busting token so WhatsApp refreshes after payments/branding changes.
+    const version = invoiceOgVersion(base);
+    expect(version).toMatch(/^[a-f0-9]{8}$/);
+    expect(meta.image).toBe(`http://localhost:4200/og/invoice/abcdEFGH12.png?v=${version}`);
+    expect(meta.imageAlt).toContain('Chinedu & Sons');
     expect(meta.imageWidth).toBe(1200);
     expect(meta.imageHeight).toBe(630);
     expect(meta.imageType).toBe('image/png');
     expect(meta.url).toBe('http://localhost:4200/v/abcdEFGH12');
     expect(meta.noscript).toContain('Chinedu &amp; Sons');
+
+    // Status-specific wording + version changes when the invoice changes (e.g., payment recorded).
+    const paid = buildInvoiceOgMeta({ ...base, status: 'PAID', documentType: 'RECEIPT', receiptNumber: 'RCT-0003', balanceDueMinor: 0, amountPaidMinor: 5000000 });
+    expect(paid.description).toContain('Paid ✓');
+    expect(invoiceOgVersion({ ...base, status: 'PAID', balanceDueMinor: 0, amountPaidMinor: 5000000 })).not.toBe(version);
+    const partial = buildInvoiceOgMeta({ ...base, status: 'PARTIAL', balanceDueMinor: 2000000, amountPaidMinor: 3000000 });
+    expect(partial.description).toContain('Balance due');
   });
 });
 
