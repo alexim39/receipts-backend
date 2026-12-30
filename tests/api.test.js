@@ -2,6 +2,9 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import request from 'supertest';
 import mongoose from 'mongoose';
 import crypto from 'crypto';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 
 process.env.NODE_ENV = 'test';
@@ -34,6 +37,7 @@ let BusinessProfile;
 let Invoice;
 let ReminderLog;
 let processAutomatedReminders;
+let pdfModule;
 
 const TINY_PNG_BASE64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=';
@@ -55,9 +59,11 @@ beforeAll(async () => {
   Invoice = mongoose.model('Invoice');
   ReminderLog = mongoose.model('ReminderLog');
   processAutomatedReminders = mod.processAutomatedReminders;
+  pdfModule = mod.pdfService;
 }, 240000);
 
 afterAll(async () => {
+  if (pdfModule) await pdfModule.closeBrowser().catch(() => {});
   await mongoose.disconnect();
   if (mongo) await mongo.stop();
 });
@@ -96,6 +102,23 @@ async function registerAndVerify(overrides = {}) {
     refreshToken: ver.body.refreshToken,
     user: ver.body.user,
   };
+}
+
+/** Simulate the end of the sign-up 14-day Pro trial → the account resolves to Free. */
+async function endTrial(u) {
+  await User.updateOne(
+    { phone: u.normalizedPhone || u.phone },
+    {
+      $set: {
+        plan: 'free',
+        planRenewsAt: null,
+        planPeriod: 'monthly',
+        trialUsedAt: true,
+        trialStartedAt: new Date(Date.now() - 15 * 86400000),
+        trialEndsAt: new Date(Date.now() - 60000),
+      },
+    }
+  );
 }
 
 function businessPayload(overrides = {}) {
@@ -285,11 +308,79 @@ describe('Business profile, media & Pro gating', () => {
     expect(Object.keys(bad.body.error.fields).some((key) => key.startsWith('phones'))).toBe(true);
   });
 
-  it('compresses Pro uploads, blocks custom logo & stamp on free plan, and puts both on Pro receipts', async () => {
+  it('unlocks custom logo & stamp immediately during the sign-up Pro trial, then blocks changes on Free', async () => {
     const u = await registerAndVerify();
     await setupBusiness(u.token);
 
-    // Free plan: neither a custom logo nor a custom stamp can be uploaded…
+    // New account: the 14-day Pro trial starts at sign-up, so custom branding works right away
+    // (no need to finalize an invoice or upgrade first).
+    const meTrial = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(meTrial.body.user.plan).toBe('free');
+    expect(meTrial.body.user.entitlements.isTrial).toBe(true);
+    expect(meTrial.body.user.entitlements.effectivePlan).toBe('pro');
+    expect(meTrial.body.user.entitlements.features.customBranding).toBe(true);
+
+    const logoTrial = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(logoTrial.status).toBe(201);
+    expect(logoTrial.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
+    const img = await api().get(logoTrial.body.url);
+    expect(img.status).toBe(200);
+
+    const stampTrial = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(stampTrial.status).toBe(201);
+    expect(stampTrial.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
+
+    // Bad image types are rejected even on Pro/trial
+    const svg = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'logo', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' });
+    expect(svg.status).toBe(422);
+
+    // Profile saves both URLs for a Pro/trial user (and can choose to let the uploaded image replace the typed script)
+    const saved = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(
+        businessPayload({
+          logoUrl: logoTrial.body.url,
+          stampOrSignatureUrl: stampTrial.body.url,
+          signatureConfig: { imagePlacement: 'instead' },
+        })
+      );
+    expect(saved.status).toBe(200);
+    expect(saved.body.business.logoUrl).toBe(logoTrial.body.url);
+    expect(saved.body.business.stampOrSignatureUrl).toBe(stampTrial.body.url);
+    expect(saved.body.business.signatureConfig.imagePlacement).toBe('instead');
+    expect(saved.body.business.signatureConfig.enabled).toBe(true);
+
+    // Finalized trial invoice freezes BOTH the custom logo and stamp in its snapshot
+    const inv = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
+    expect(inv.status).toBe(201);
+    expect(inv.body.invoice.businessSnapshot.logoUrl).toBe(logoTrial.body.url);
+    expect(inv.body.invoice.businessSnapshot.stampOrSignatureUrl).toBe(stampTrial.body.url);
+    expect(inv.body.invoice.businessSnapshot.signature.enabled).toBe(true);
+    expect(inv.body.invoice.businessSnapshot.signature.imagePlacement).toBe('instead');
+
+    // Public view exposes both so the branded receipt shows the logo + stamp to the customer
+    const pub = await api().get(`/api/v1/public/invoices/${inv.body.invoice.publicSlug}`);
+    expect(pub.status).toBe(200);
+    expect(pub.body.business.logoUrl).toBe(logoTrial.body.url);
+    expect(pub.body.business.stampOrSignatureUrl).toBe(stampTrial.body.url);
+
+    // Trial ends → default Free plan: existing uploads are preserved, but no new logo/stamp changes.
+    await endTrial(u);
+    const after = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(after.body.user.entitlements.isTrial).toBe(false);
+    expect(after.body.user.entitlements.effectivePlan).toBe('free');
+    expect(after.body.user.entitlements.features.customBranding).toBe(false);
+
     const logoFree = await api()
       .post('/api/v1/business/media')
       .set(auth(u.token))
@@ -314,71 +405,6 @@ describe('Business profile, media & Pro gating', () => {
     expect(putLogoFree.status).toBe(403);
     expect(putLogoFree.body.error.code).toBe('PRO_FEATURE');
     expect(putLogoFree.body.error.fields).toBeUndefined();
-
-    // Free invoice snapshot has no custom logo or stamp (renderer falls back to monogram + auto text stamp)
-    const freeInv = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
-    expect(freeInv.status).toBe(201);
-    expect(freeInv.body.invoice.businessSnapshot.logoUrl).toBeNull();
-    expect(freeInv.body.invoice.businessSnapshot.stampOrSignatureUrl).toBeNull();
-
-    // Upgrade to Pro -> upload custom logo AND custom stamp/signature
-    const upgrade = await api().post('/api/v1/payments/dev-upgrade').set(auth(u.token));
-    expect(upgrade.status).toBe(200);
-    expect(upgrade.body.user.plan).toBe('pro');
-
-    const logoPro = await api()
-      .post('/api/v1/business/media')
-      .set(auth(u.token))
-      .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
-    expect(logoPro.status).toBe(201);
-    expect(logoPro.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
-    const img = await api().get(logoPro.body.url);
-    expect(img.status).toBe(200);
-
-    const stampPro = await api()
-      .post('/api/v1/business/media')
-      .set(auth(u.token))
-      .send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
-    expect(stampPro.status).toBe(201);
-    expect(stampPro.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
-
-    // Bad image types are rejected even on Pro
-    const svg = await api()
-      .post('/api/v1/business/media')
-      .set(auth(u.token))
-      .send({ kind: 'logo', dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' });
-    expect(svg.status).toBe(422);
-
-    // Profile saves both URLs for a Pro user (and can choose to let the uploaded image replace the typed script)
-    const saved = await api()
-      .put('/api/v1/business')
-      .set(auth(u.token))
-      .send(
-        businessPayload({
-          logoUrl: logoPro.body.url,
-          stampOrSignatureUrl: stampPro.body.url,
-          signatureConfig: { imagePlacement: 'instead' },
-        })
-      );
-    expect(saved.status).toBe(200);
-    expect(saved.body.business.logoUrl).toBe(logoPro.body.url);
-    expect(saved.body.business.stampOrSignatureUrl).toBe(stampPro.body.url);
-    expect(saved.body.business.signatureConfig.imagePlacement).toBe('instead');
-    expect(saved.body.business.signatureConfig.enabled).toBe(true);
-
-    // Finalized Pro invoice freezes BOTH the custom logo and stamp in its snapshot
-    const inv = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
-    expect(inv.status).toBe(201);
-    expect(inv.body.invoice.businessSnapshot.logoUrl).toBe(logoPro.body.url);
-    expect(inv.body.invoice.businessSnapshot.stampOrSignatureUrl).toBe(stampPro.body.url);
-    expect(inv.body.invoice.businessSnapshot.signature.enabled).toBe(true);
-    expect(inv.body.invoice.businessSnapshot.signature.imagePlacement).toBe('instead');
-
-    // Public view exposes both so the branded receipt shows the logo + stamp to the customer
-    const pub = await api().get(`/api/v1/public/invoices/${inv.body.invoice.publicSlug}`);
-    expect(pub.status).toBe(200);
-    expect(pub.body.business.logoUrl).toBe(logoPro.body.url);
-    expect(pub.body.business.stampOrSignatureUrl).toBe(stampPro.body.url);
   });
 });
 
@@ -657,8 +683,8 @@ describe('Plans, quota & upgrade', () => {
   it('enforces 10 finalized invoices per WAT month, allows Pro upgrade, and does not charge drafts', async () => {
     const u = await registerAndVerify();
     await setupBusiness(u.token);
-    // This account has already used its one-time Pro trial — the Free quota applies.
-    await User.updateOne({ phone: u.normalizedPhone }, { $set: { trialUsedAt: true, trialStartedAt: null, trialEndsAt: null } });
+    // This account's one-time sign-up Pro trial has ended — the Free quota applies.
+    await endTrial(u);
 
     const pricing = await api().get('/api/v1/public/pricing');
     expect(pricing.status).toBe(200);
@@ -1105,27 +1131,48 @@ describe('Pricing tiers & 14-day Pro trial', () => {
     expect(pricing.body.pro.features[0]).toBe('All free tier features');
   });
 
-  it('starts a one-time 14-day Pro trial on the first finalized invoice, unlocks Pro features, then falls back to Free', async () => {
+  it('starts the one-time 14-day Pro trial automatically at sign-up, unlocks every Pro feature, then falls back to Free', async () => {
     const u = await registerAndVerify();
+
+    // Trial is active straight after sign-up (verify-otp), before any invoice exists.
+    expect(u.user.plan).toBe('free');
+    expect(u.user.entitlements.isTrial).toBe(true);
+    expect(u.user.entitlements.effectivePlan).toBe('pro');
+    expect(u.user.entitlements.isPro).toBe(true);
+    expect(u.user.entitlements.trial.daysLeft).toBeGreaterThanOrEqual(13);
+    expect(u.user.entitlements.trial.available).toBe(false);
+    expect(u.user.entitlements.limits.monthlyInvoices).toBeNull();
+    expect(u.user.entitlements.features).toMatchObject({
+      customBranding: true,
+      smsSharing: true,
+      automatedReminders: true,
+      hideFooter: true,
+    });
+
     await setupBusiness(u.token);
 
-    const before = await api().get('/api/v1/auth/me').set(auth(u.token));
-    expect(before.body.user.plan).toBe('free');
-    expect(before.body.user.entitlements.isTrial).toBe(false);
-    expect(before.body.user.entitlements.trial.available).toBe(true);
-    expect(before.body.user.entitlements.limits.monthlyInvoices).toBe(10);
+    // The reported bug: a brand-new account can upload its logo & stamp/signature immediately.
+    const trialLogo = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(trialLogo.status).toBe(201);
+    const trialStamp = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(trialStamp.status).toBe(201);
 
     const first = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
     expect(first.status).toBe(201);
     const slug = first.body.invoice.publicSlug;
+    expect(first.body.invoice.businessSnapshot.logoUrl).toBe(trialLogo.body.url);
+    expect(first.body.invoice.businessSnapshot.stampOrSignatureUrl).toBe(trialStamp.body.url);
 
     const during = await api().get('/api/v1/auth/me').set(auth(u.token));
     expect(during.body.user.entitlements.isTrial).toBe(true);
     expect(during.body.user.entitlements.effectivePlan).toBe('pro');
-    expect(during.body.user.entitlements.isPro).toBe(true);
-    expect(during.body.user.entitlements.trial.daysLeft).toBeGreaterThanOrEqual(13);
     expect(during.body.user.entitlements.limits.monthlyInvoices).toBeNull();
-    expect(during.body.user.entitlements.trial.available).toBe(false);
 
     // Pro footer hiding applies during the trial (computed live, not frozen in the snapshot).
     const pubTrial = await api().get(`/api/v1/public/invoices/${slug}`);
@@ -1193,22 +1240,38 @@ describe('Pricing tiers & 14-day Pro trial', () => {
     expect(pubPro.body.business.showFooter).toBe(false);
   });
 
-  it('starts the trial manually for accounts that have not invoiced yet (once only)', async () => {
+  it('enrols every new account in the trial at sign-up (one trial per account; manual start is a no-op)', async () => {
     const u = await registerAndVerify();
+    expect(u.user.entitlements.isTrial).toBe(true);
+
+    const stored = await User.findOne({ phone: u.normalizedPhone }).lean();
+    expect(stored.plan).toBe('free');
+    expect(stored.trialUsedAt).toBe(true);
+    expect(stored.trialStartedAt).toBeTruthy();
+    const ends = new Date(stored.trialEndsAt).getTime();
+    expect(ends).toBeGreaterThan(Date.now() + 13 * 86400000);
+    expect(ends).toBeLessThanOrEqual(Date.now() + 14 * 86400000 + 5000);
+
+    // Legacy/manual start endpoint: already active → no-op, never a second trial.
     const start = await api().post('/api/v1/payments/trial').set(auth(u.token));
     expect(start.status).toBe(200);
-    expect(start.body.started).toBe(true);
+    expect(start.body.started).toBe(false);
     expect(start.body.user.entitlements.isTrial).toBe(true);
+    expect(start.body.user.entitlements.trial.available).toBe(false);
+
+    // After the trial ends it defaults to Free and still cannot be restarted.
+    await endTrial(u);
     const again = await api().post('/api/v1/payments/trial').set(auth(u.token));
+    expect(again.status).toBe(200);
     expect(again.body.started).toBe(false);
+    expect(again.body.user.entitlements.isTrial).toBe(false);
+    expect(again.body.user.entitlements.effectivePlan).toBe('free');
   });
 
   it('adds a paid period on top of the remaining trial days', async () => {
     const u = await registerAndVerify();
-    await setupBusiness(u.token);
-    const first = await createInvoice(u.token, { items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 100000 }], discountMinor: 0 });
-    expect(first.status).toBe(201);
     const before = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(before.body.user.entitlements.isTrial).toBe(true);
     const trialEndsAt = new Date(before.body.user.entitlements.trial.endsAt).getTime();
     expect(trialEndsAt).toBeGreaterThan(Date.now() + 13 * 86400000);
 
@@ -1348,6 +1411,20 @@ describe('Admin API & admin app', () => {
     expect(search.body.items.some((x) => x.id === admin.user.id)).toBe(true);
 
     const targetId = plain.user.id;
+    // The account is on its sign-up Pro trial right after registering.
+    const mePlain = await api().get('/api/v1/auth/me').set(auth(plain.token));
+    expect(mePlain.body.user.entitlements.isTrial).toBe(true);
+
+    // Admin forcing Free ends the remaining sign-up trial immediately.
+    const trialOff = await api()
+      .post(`/api/v1/admin/users/${targetId}/plan`)
+      .set(auth(admin.token))
+      .send({ plan: 'free', note: 'Trial off' });
+    expect(trialOff.status).toBe(200);
+    expect(trialOff.body.user.plan).toBe('free');
+    expect(trialOff.body.user.effectivePlan).toBe('free');
+    expect(trialOff.body.user.isTrial).toBe(false);
+
     const changed = await api()
       .post(`/api/v1/admin/users/${targetId}/plan`)
       .set(auth(admin.token))
@@ -1382,6 +1459,8 @@ describe('Admin API & admin app', () => {
     expect(free.status).toBe(200);
     expect(free.body.user.plan).toBe('free');
     expect(free.body.user.planRenewsAt).toBeNull();
+    expect(free.body.user.effectivePlan).toBe('free');
+    expect(free.body.user.isTrial).toBe(false);
   });
 
   it('serves the Angular admin app at /admin and keeps it out of search engines', async () => {
@@ -2079,4 +2158,133 @@ describe('Online invoice payments (Paystack split)', () => {
     expect(audit.body.items[0]).toMatchObject({ action: 'payment_flag.resolve', targetId: extraFlag.id });
     expect(audit.body.items[0].meta).toMatchObject({ reference: 'roip_recon_extra', resolution: 'refunded' });
   }, 60000);
+});
+
+describe('Server-side PDF generation', () => {
+  function binaryParser(res, callback) {
+    const chunks = [];
+    res.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    res.on('end', () => callback(null, Buffer.concat(chunks)));
+  }
+
+  function postPdf(url, token, body = {}) {
+    let req = api().post(url).buffer(true).parse(binaryParser);
+    if (token) req = req.set(auth(token));
+    return req.send(body);
+  }
+
+  function mediaBox(buffer) {
+    const text = buffer.toString('latin1');
+    const m = /\/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)\s*\]/.exec(text);
+    return m ? { width: Number(m[1]), height: Number(m[2]) } : null;
+  }
+
+  it('renders A4 & 80mm thermal receipt PDFs via headless Chromium, with caching and access control', async () => {
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const port = server.address().port;
+    const prevBase = process.env.PDF_BASE_URL;
+    const prevCache = process.env.PDF_CACHE_DIR;
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ro-pdf-cache-'));
+    process.env.PDF_BASE_URL = `http://127.0.0.1:${port}`;
+    process.env.PDF_CACHE_DIR = cacheDir;
+    try {
+      const u = await registerAndVerify();
+      await setupBusiness(u.token);
+      const created = await createInvoice(u.token, {
+        items: [{ description: 'Cement (50kg bag)', quantity: 10, unitPriceMinor: 950000 }],
+        discountMinor: 0,
+        vatRate: 0,
+      });
+      expect(created.status).toBe(201);
+      const inv = created.body.invoice;
+      const slug = inv.publicSlug;
+
+      // 1) Owner PDF (A4, classic layout)
+      const ownerPdf = await postPdf(`/api/v1/invoices/${inv.id}/pdf`, u.token);
+      if (ownerPdf.status === 503 && ownerPdf.body.toString('latin1').includes('PDF_RENDERER_UNAVAILABLE')) {
+        // No Chrome/Edge/Chromium on this machine — the UI silently falls back to on-device PDFs.
+        return;
+      }
+      expect(ownerPdf.status).toBe(200);
+      expect(ownerPdf.headers['content-type']).toContain('application/pdf');
+      expect(ownerPdf.headers['content-disposition']).toBe('attachment; filename="INV-0001-Adeola-Furniture-Stores.pdf"');
+      expect(ownerPdf.headers['x-pdf-cached']).toBe('false');
+      expect(Buffer.isBuffer(ownerPdf.body)).toBe(true);
+      expect(ownerPdf.body.length).toBeGreaterThan(2000);
+      expect(ownerPdf.body.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+      const a4 = mediaBox(ownerPdf.body);
+      expect(a4).toBeTruthy();
+      expect(a4.width).toBeGreaterThan(590);
+      expect(a4.width).toBeLessThan(600);
+      expect(a4.height).toBeGreaterThan(835);
+      expect(a4.height).toBeLessThan(850);
+
+      // Second call → identical bytes served from the PDF cache.
+      const cachedPdf = await postPdf(`/api/v1/invoices/${inv.id}/pdf`, u.token);
+      expect(cachedPdf.status).toBe(200);
+      expect(cachedPdf.headers['x-pdf-cached']).toBe('true');
+      expect(Buffer.compare(ownerPdf.body, cachedPdf.body)).toBe(0);
+
+      // 2) Public PDF with an ephemeral download-only signature (never persisted on the invoice).
+      const publicPdf = await postPdf(`/api/v1/public/invoices/${slug}/pdf`, null, {
+        customerSignature: { displayName: 'Adeola Stores', style: 'minimal' },
+      });
+      expect(publicPdf.status).toBe(200);
+      expect(publicPdf.headers['content-type']).toContain('application/pdf');
+      expect(publicPdf.body.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+      const pubBox = mediaBox(publicPdf.body);
+      expect(pubBox.width).toBeGreaterThan(590);
+      const ownerAfter = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(u.token));
+      expect(ownerAfter.body.invoice.customerSignature).toBeNull();
+
+      // Invalid signature payload is rejected before rendering.
+      const badSig = await postPdf(`/api/v1/public/invoices/${slug}/pdf`, null, { customerSignature: { displayName: '' } });
+      expect(badSig.status).toBe(422);
+
+      // 3) Access control and link lifecycle
+      const stranger = await registerAndVerify();
+      expect((await postPdf(`/api/v1/invoices/${inv.id}/pdf`, stranger.token)).status).toBe(404);
+      expect((await postPdf(`/api/v1/invoices/${inv.id}/pdf`, null)).status).toBe(401);
+      expect((await postPdf('/api/v1/public/invoices/doesnotexist/pdf', null)).status).toBe(404);
+      await api().post(`/api/v1/invoices/${inv.id}/revoke-link`).set(auth(u.token));
+      expect((await postPdf(`/api/v1/public/invoices/${slug}/pdf`, null)).status).toBe(410);
+      // The owner can still download their own receipt after stopping the customer link.
+      expect((await postPdf(`/api/v1/invoices/${inv.id}/pdf`, u.token)).status).toBe(200);
+
+      // 4) Thermal layout → single 80mm-wide page (80mm ≈ 226.8pt)
+      const t = await registerAndVerify();
+      await setupBusiness(t.token, {
+        templateConfig: { ...businessPayload().templateConfig, layoutStyle: 'thermal-pos' },
+      });
+      const thermalInv = await createInvoice(t.token, {
+        items: [{ description: 'Ankara fabric (yard)', quantity: 6, unitPriceMinor: 350000 }],
+        discountMinor: 0,
+        vatRate: 0,
+      });
+      expect(thermalInv.status).toBe(201);
+      const thermalPdf = await postPdf(`/api/v1/public/invoices/${thermalInv.body.invoice.publicSlug}/pdf`, null);
+      expect(thermalPdf.status).toBe(200);
+      const box = mediaBox(thermalPdf.body);
+      expect(box).toBeTruthy();
+      expect(box.width).toBeGreaterThan(223);
+      expect(box.width).toBeLessThan(231);
+      expect(box.height).toBeGreaterThan(200);
+    } finally {
+      if (prevBase === undefined) delete process.env.PDF_BASE_URL;
+      else process.env.PDF_BASE_URL = prevBase;
+      if (prevCache === undefined) delete process.env.PDF_CACHE_DIR;
+      else process.env.PDF_CACHE_DIR = prevCache;
+      // Close the shared headless browser first so its keep-alive sockets don't hold the test server open.
+      if (pdfModule) await pdfModule.closeBrowser().catch(() => {});
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      try {
+        fs.rmSync(cacheDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }, 240000);
 });

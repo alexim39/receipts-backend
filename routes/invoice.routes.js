@@ -2,7 +2,8 @@ const express = require('express');
 const { z } = require('zod');
 const { validate } = require('../middleware/validate');
 const { requireInvoiceQuota } = require('../middleware/planLimit');
-const { emailLimiter } = require('../middleware/rateLimit');
+const { emailLimiter, pdfLimiter } = require('../middleware/rateLimit');
+const pdfService = require('../services/pdf.service');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { isValidDateOnly, todayWAT } = require('../utils/dates');
@@ -322,6 +323,23 @@ router.post(
   asyncHandler(async (req, res) => {
     const invoice = await reversePayment(req.user, req.params.id, req.params.paymentId);
     res.json({ invoice });
+  })
+);
+
+/* POST /api/v1/invoices/:id/pdf — server-rendered PDF (headless Chromium); client falls back to on-device PDF on error */
+router.post(
+  '/:id/pdf',
+  pdfLimiter,
+  asyncHandler(async (req, res) => {
+    const invoice = await findOwnedInvoice(req.user._id, req.params.id);
+    if (invoice.isDeleted) throw new AppError(404, 'NOT_FOUND', 'We could not find that invoice.');
+    const { buffer, fileName, cached } = await pdfService.generateInvoicePdf(invoice, { kind: 'owner' });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Length', String(buffer.length));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-PDF-Cached', cached ? 'true' : 'false');
+    res.send(buffer);
   })
 );
 

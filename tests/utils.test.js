@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
+import pdf from '../services/pdf.service.js';
 import storage from '../utils/storage.js';
 import money from '../utils/money.js';
 import words from '../utils/words.js';
@@ -666,5 +668,67 @@ describe('signup attribution helpers (referral / campaign ?ref=)', () => {
     expect(visitTouchKey(null)).toBe('');
     // All buckets stay within the ReferralVisit.touchKey maxlength (220).
     expect(visitTouchKey({ kind: 'campaign', ref: 'a'.repeat(64), utmSource: 'x'.repeat(80), utmMedium: 'y'.repeat(80), utmCampaign: 'z'.repeat(80) }).length).toBeLessThanOrEqual(220);
+  });
+});
+
+describe('server-side PDF helpers', () => {
+  const b64url = (value) => Buffer.from(value).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+
+  it('signs and verifies short-lived print tokens, rejecting tampering and expiry', () => {
+    const prevSecret = process.env.PRINT_TOKEN_SECRET;
+    process.env.PRINT_TOKEN_SECRET = 'unit-test-print-secret';
+    try {
+      const token = pdf.createPrintToken({
+        invoiceId: '6512abc00000000000000001',
+        kind: 'public',
+        signature: { displayName: 'Adeola Stores', style: 'minimal', email: 'A@B.com' },
+      });
+      const payload = pdf.verifyPrintToken(token);
+      expect(payload).toMatchObject({ invoiceId: '6512abc00000000000000001', kind: 'public' });
+      expect(payload.sig).toMatchObject({ displayName: 'Adeola Stores', style: 'minimal', email: 'a@b.com' });
+      expect(payload.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
+
+      // Tampered body / signature → rejected.
+      const [body, mac] = token.split('.');
+      const flipped = `${body.slice(0, -1)}${body.slice(-1) === 'A' ? 'B' : 'A'}.${mac}`;
+      expect(pdf.verifyPrintToken(flipped)).toBeNull();
+      expect(pdf.verifyPrintToken(token + 'x')).toBeNull();
+      expect(pdf.verifyPrintToken('')).toBeNull();
+      expect(pdf.verifyPrintToken('not-a-token')).toBeNull();
+
+      // Expired token signed with the same secret → rejected.
+      const oldPayload = b64url(JSON.stringify({ invoiceId: '6512abc00000000000000001', kind: 'public', exp: Math.floor(Date.now() / 1000) - 5 }));
+      const oldMac = crypto.createHmac('sha256', 'unit-test-print-secret').update(oldPayload).digest('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      expect(pdf.verifyPrintToken(`${oldPayload}.${oldMac}`)).toBeNull();
+
+      // A token signed with another secret → rejected.
+      process.env.PRINT_TOKEN_SECRET = 'different-secret';
+      expect(pdf.verifyPrintToken(token)).toBeNull();
+    } finally {
+      if (prevSecret === undefined) delete process.env.PRINT_TOKEN_SECRET;
+      else process.env.PRINT_TOKEN_SECRET = prevSecret;
+    }
+  });
+
+  it('builds safe PDF filenames and content-aware cache keys', () => {
+    const invoice = {
+      _id: 'abc',
+      documentType: 'RECEIPT',
+      invoiceNumber: 'INV-0001',
+      receiptNumber: 'RCT-0002',
+      customer: { name: 'Adeola Furniture Stores' },
+      status: 'PAID',
+      updatedAt: new Date('2026-12-30T10:00:00Z'),
+    };
+    expect(pdf.pdfFileName(invoice)).toBe('RCT-0002-Adeola-Furniture-Stores.pdf');
+    expect(pdf.pdfFileName({ documentType: 'INVOICE', invoiceNumber: 'INV-0007', customer: { name: '  Chinedu & Sons / <Ltd>  ' } })).toBe('INV-0007-Chinedu-Sons-Ltd.pdf');
+    expect(pdf.pdfFileName({ invoiceNumber: 'INV-0009', customer: {} })).toBe('INV-0009-Customer.pdf');
+
+    const k1 = pdf.pdfCacheKey(invoice);
+    const k2 = pdf.pdfCacheKey({ ...invoice, updatedAt: new Date('2026-12-30T10:00:00Z') });
+    expect(k1).toBe(k2);
+    expect(pdf.pdfCacheKey({ ...invoice, status: 'UNPAID' })).not.toBe(k1);
+    expect(pdf.pdfCacheKey({ ...invoice, receiptNumber: 'RCT-0003' })).not.toBe(k1);
+    expect(pdf.pdfCacheKey(invoice, { signature: { displayName: 'Adeola Stores' } })).not.toBe(k1);
   });
 });

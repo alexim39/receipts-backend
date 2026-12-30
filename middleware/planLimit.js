@@ -5,7 +5,8 @@ const { hasUnlimitedInvoices } = require('../services/entitlements');
  * Enforces the monthly invoice allowance before an invoice is finalized.
  * Idempotent replays / draft finalizations skip the fast-path check and are
  * re-checked inside invoice.service.finalizeInvoice after replay detection.
- * Eligible free accounts also auto-start their 14-day Pro trial on first value.
+ * New accounts already start their 14-day Pro trial at sign-up; the first-invoice
+ * startTrialIfEligible call below is only a fallback for legacy free accounts.
  */
 async function requireInvoiceQuota(req, res, next) {
   try {

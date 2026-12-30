@@ -21,7 +21,7 @@ const {
   revokeAllForUser,
 } = require('../utils/tokens');
 const { isProd } = require('../utils/constants');
-const { expireIfNeeded } = require('../services/plan.service');
+const { expireIfNeeded, startTrialIfEligible } = require('../services/plan.service');
 const { promoteIfConfigured } = require('../utils/admin');
 
 const channelField = z.enum(['sms', 'email']).optional();
@@ -187,6 +187,10 @@ router.post(
     user.phoneVerified = true;
     await user.save();
     await promoteIfConfigured(user);
+    // Every new account gets the one-time 14-day Pro trial from sign-up (first successful
+    // verification) — all app features are unlocked immediately, no invoice required.
+    // After 14 days the account simply resolves to Free unless a paid tier was chosen.
+    await startTrialIfEligible(user);
 
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });
@@ -284,6 +288,8 @@ router.post(
     await user.save();
     await expireIfNeeded(user);
     await promoteIfConfigured(user);
+    // Accounts that verify for the first time via OTP login also start their sign-up trial.
+    await startTrialIfEligible(user);
 
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });

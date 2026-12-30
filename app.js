@@ -23,6 +23,7 @@ const { smsStatus } = require('./utils/sms');
 const { smtpConfigured } = require('./utils/emailService');
 const { isCloudinaryEnabled } = require('./utils/storage');
 const { processAutomatedReminders } = require('./services/reminder.service');
+const { pdfHealthLabel } = require('./services/pdf.service');
 
 const authRoutes = require('./routes/auth.routes');
 const usersRoutes = require('./routes/users.routes');
@@ -31,6 +32,7 @@ const invoiceRoutes = require('./routes/invoice.routes');
 const publicRoutes = require('./routes/public.routes');
 const paymentsRoutes = require('./routes/payments.routes');
 const adminRoutes = require('./routes/admin.routes');
+const printRoutes = require('./routes/print.routes');
 
 /**
  * Admin console (Angular 21 app in <repo>/admin) is built to admin/dist/admin/browser and served at /admin.
@@ -222,6 +224,7 @@ function createApp() {
         email: smtpConfigured() ? 'smtp' : 'console',
         payments: paystackConfigured() ? 'configured' : 'disabled',
         storage: isCloudinaryEnabled() ? 'cloudinary' : 'local',
+        pdf: pdfHealthLabel(),
       },
     })
   );
@@ -230,6 +233,7 @@ function createApp() {
   api.use('/business', requireAuth, businessRoutes);
   api.use('/invoices', requireAuth, invoiceRoutes);
   api.use('/public', publicLimiter, publicRoutes);
+  api.use('/print', publicLimiter, printRoutes);
   api.use('/payments', paymentsRoutes);
   api.use('/admin', requireAuth, adminRoutes);
   api.use((req, res, next) => next(new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.')));
@@ -327,4 +331,4 @@ function createApp() {
   return app;
 }
 
-module.exports = { createApp, ensureDefaultOgImage, frontendDistDir, adminDistDir, processAutomatedReminders };
+module.exports = { createApp, ensureDefaultOgImage, frontendDistDir, adminDistDir, processAutomatedReminders, pdfService: require('./services/pdf.service') };

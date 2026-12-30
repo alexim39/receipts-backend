@@ -3,6 +3,8 @@ const { z } = require('zod');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { validate } = require('../middleware/validate');
+const { pdfLimiter } = require('../middleware/rateLimit');
+const pdfService = require('../services/pdf.service');
 const { pricingPayload } = require('../services/plan.service');
 const { paystackConfigured } = require('../services/payment.service');
 const { resolveEntitlements } = require('../services/entitlements');
@@ -21,6 +23,10 @@ const signatureSchema = z.object({
   ),
   phone: z.string().trim().max(30).optional().default(''),
   style: z.enum(['classic', 'casual', 'minimal']).optional().default('classic'),
+});
+
+const publicPdfSchema = z.object({
+  customerSignature: signatureSchema.optional(),
 });
 
 /* GET /api/v1/public/pricing */
@@ -88,6 +94,38 @@ router.get(
       return;
     }
     res.json({ ...(await publicPayloadFor(state.invoice)), payment });
+  })
+);
+
+/* POST /api/v1/public/invoices/:slug/pdf — server-rendered receipt PDF (optional download-only signature) */
+router.post(
+  '/invoices/:slug/pdf',
+  pdfLimiter,
+  validate({ body: publicPdfSchema }),
+  asyncHandler(async (req, res) => {
+    const state = await getPublicState(String(req.params.slug || ''));
+    if (state.state === 'not_found') {
+      throw new AppError(404, 'NOT_FOUND', "We couldn't find this invoice. Please check the link and try again.");
+    }
+    if (state.state === 'gone') {
+      throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
+    }
+    const sigInput = req.body && req.body.customerSignature;
+    const signature = sigInput
+      ? {
+          displayName: sigInput.displayName,
+          email: sigInput.email || '',
+          phone: sigInput.phone || '',
+          style: sigInput.style || 'classic',
+        }
+      : null;
+    const { buffer, fileName, cached } = await pdfService.generateInvoicePdf(state.invoice, { kind: 'public', signature });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.setHeader('Content-Length', String(buffer.length));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-PDF-Cached', cached ? 'true' : 'false');
+    res.send(buffer);
   })
 );
 

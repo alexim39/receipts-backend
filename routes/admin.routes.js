@@ -658,6 +658,9 @@ router.post(
       target.plan = 'free';
       target.planRenewsAt = null;
       target.planPeriod = 'monthly';
+      // Forcing Free ends any remaining sign-up trial immediately and prevents a later re-trial.
+      target.trialEndsAt = null;
+      target.trialUsedAt = true;
       await target.save();
     } else {
       await activatePlan(target, plan, { days, period });

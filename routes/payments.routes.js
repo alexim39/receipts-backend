@@ -29,7 +29,8 @@ router.get(
   })
 );
 
-/* POST /api/v1/payments/trial — start the one-time 14-day Pro trial (also auto-starts on first invoice) */
+/* POST /api/v1/payments/trial — legacy/manual entry point. New accounts already start the one-time
+   14-day Pro trial automatically at sign-up (verify-otp), so for them this is a no-op (`started: false`). */
 router.post(
   '/trial',
   requireAuth,

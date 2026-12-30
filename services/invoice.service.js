@@ -217,7 +217,8 @@ async function finalizeInvoice(user, body) {
     draftDoc = await Invoice.findOne({ userId: user._id, draftKey: body.draftKey, isDraft: true });
   }
 
-  // 3. First finalized invoice starts the one-time 14-day Pro trial (no-op if not eligible).
+  // 3. New accounts already started the one-time 14-day Pro trial at sign-up; this call is
+  //    only a fallback for legacy free accounts (idempotent, no-op when already used/active).
   //    Quota is then checked against the effective plan (trial = unlimited).
   await startTrialIfEligible(user);
   await ensureQuota(user);

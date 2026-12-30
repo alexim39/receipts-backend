@@ -38,5 +38,11 @@ const emailLimiter = makeLimiter({
   limit: 30,
   message: 'Too many emails sent. Please try again later.',
 });
+// PDF rendering uses a headless browser — cap requests per IP.
+const pdfLimiter = makeLimiter({
+  windowMs: 15 * 60 * 1000,
+  limit: 40,
+  message: 'Too many PDF requests. Please wait a few minutes and try again.',
+});
 
-module.exports = { generalLimiter, authLimiter, otpLimiter, publicLimiter, emailLimiter, makeLimiter };
+module.exports = { generalLimiter, authLimiter, otpLimiter, publicLimiter, emailLimiter, pdfLimiter, makeLimiter };

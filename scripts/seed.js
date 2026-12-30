@@ -6,6 +6,7 @@ const User = require('../models/User');
 const BusinessProfile = require('../models/BusinessProfile');
 const Invoice = require('../models/Invoice');
 const { finalizeInvoice } = require('../services/invoice.service');
+const { startTrialIfEligible } = require('../services/plan.service');
 const { todayWAT, addDays } = require('../utils/dates');
 
 const DEMO_PHONE = '+2348031234567';
@@ -30,6 +31,8 @@ async function seed() {
     user.onboardingCompleted = true;
     await user.save();
   }
+  // Match the sign-up flow: a fresh demo account starts its one-time 14-day Pro trial too.
+  await startTrialIfEligible(user);
 
   let business = await BusinessProfile.findOne({ userId: user._id });
   if (!business) {

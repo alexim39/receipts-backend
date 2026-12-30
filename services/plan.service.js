@@ -69,8 +69,12 @@ async function ensureQuota(user, now = new Date()) {
 }
 
 /**
- * Start the 14-day Pro trial (once per account). Called automatically when the first
- * invoice is finalized, or manually via POST /api/v1/payments/trial.
+ * Start the one-time 14-day Pro trial. New accounts get it automatically at sign-up
+ * (first successful phone verification in auth.routes verify-otp / otp login), so every
+ * app feature is unlocked for 14 days from sign-up. Still safe to call elsewhere: the
+ * manual endpoint (POST /api/v1/payments/trial) and the first-invoice hook reuse it as an
+ * idempotent fallback for legacy accounts. After trialEndsAt the account resolves to Free
+ * automatically unless a paid tier was chosen.
  */
 async function startTrialIfEligible(user, now = new Date()) {
   if (!user) return false;

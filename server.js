@@ -7,6 +7,7 @@ const { smsConfigured } = require('./utils/sms');
 const { smtpConfigured } = require('./utils/emailService');
 const { paystackConfigured } = require('./services/payment.service');
 const { isCloudinaryEnabled } = require('./utils/storage');
+const { pdfHealthLabel, closeBrowser, warmUpPdf } = require('./services/pdf.service');
 
 const PORT = Number(process.env.PORT || 5000);
 
@@ -52,6 +53,9 @@ function validateConfig(env = process.env) {
   if (!has('ADMIN_EMAILS') && !has('ADMIN_PHONES')) {
     warnings.push('ADMIN_EMAILS / ADMIN_PHONES not set — the /admin console cannot be accessed.');
   }
+  if (pdfHealthLabel() === 'unavailable') {
+    warnings.push('Server-side PDF renderer unavailable (no Chrome/Edge/Chromium found) — set PDF_BROWSER_EXECUTABLE. The app will fall back to on-device PDF generation.');
+  }
   return { errors, warnings };
 }
 
@@ -72,10 +76,17 @@ async function main() {
 
   const server = app.listen(PORT, () => {
     console.log(`Receipts.online API listening on http://localhost:${PORT}`);
+    // Pre-launch the headless browser + warm the print route so the first PDF download is fast.
+    if (pdfHealthLabel() === 'chromium' && String(process.env.PDF_WARMUP || 'true').toLowerCase() !== 'false') {
+      setTimeout(() => {
+        warmUpPdf().catch(() => {});
+      }, 800);
+    }
   });
 
   const shutdown = () => {
     server.close(async () => {
+      await closeBrowser();
       await mongoose.disconnect().catch(() => {});
       process.exit(0);
     });
