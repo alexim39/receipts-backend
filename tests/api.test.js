@@ -902,6 +902,9 @@ describe('Buyer wallet (My receipts) — receipts from every seller in one place
     expect(listBefore.body.total).toBe(2);
     const chineCard = listBefore.body.items.find((i) => i.id === chineId);
     expect(chineCard).toMatchObject({ documentType: 'RECEIPT', status: 'PAID', businessName: 'Chine Fashion', source: 'phone', autoMatched: true, savedManually: false, linkActive: true });
+    // Frozen seller branding/layout metadata powers the My receipts grid thumbnails.
+    expect(chineCard.preview).toMatchObject({ businessName: 'Chine Fashion', layoutStyle: 'classic-booklet', headerAlignment: 'center', showWatermark: true, showBorderGrid: true });
+    expect(chineCard.dueState).toBeNull();
     const savedCard = listBefore.body.items.find((i) => i.id === savedInv.body.invoice.id);
     expect(savedCard).toMatchObject({ businessName: 'Frank Electronics', source: 'saved', savedManually: true, autoMatched: false });
     // Email-only receipt is not visible before verification.

@@ -13,6 +13,7 @@ const mongoose = require('mongoose');
 const Invoice = require('../models/Invoice');
 const { AppError } = require('../utils/AppError');
 const { currencySymbol, paystackCallbackBaseUrl } = require('../utils/constants');
+const { dueState } = require('../utils/dates');
 const {
   publicInvoicePayload,
   claimInvoicePayment,
@@ -65,6 +66,21 @@ async function countPendingEmailReceipts(user) {
   return Invoice.countDocuments(filter);
 }
 
+/** Compact frozen branding/layout summary for My receipts grid thumbnails. */
+function previewFromSnapshot(snap, fallbackName = 'Business') {
+  const t = (snap && snap.templateConfig) || {};
+  return {
+    businessName: String((snap && snap.businessName) || fallbackName || 'Business').slice(0, 160),
+    tagline: String((snap && snap.tagline) || '').slice(0, 120),
+    logoUrl: (snap && snap.logoUrl) || null,
+    layoutStyle: t.layoutStyle || 'classic-booklet',
+    primaryColor: t.primaryColor || '#008751',
+    headerAlignment: t.headerAlignment === 'left' ? 'left' : 'center',
+    showWatermark: t.showWatermark !== false,
+    showBorderGrid: t.showBorderGrid !== false,
+  };
+}
+
 function listItem(doc, user) {
   const snap = doc.businessSnapshot || {};
   const code = snap.currencyCode || 'NGN';
@@ -78,6 +94,7 @@ function listItem(doc, user) {
     status: doc.status,
     issueDate: doc.issueDate || '',
     dueDate: doc.dueDate || null,
+    dueState: doc.status === 'PAID' ? null : dueState(doc.dueDate),
     grandTotalMinor: doc.grandTotalMinor || 0,
     amountPaidMinor: doc.amountPaidMinor || 0,
     balanceDueMinor: doc.balanceDueMinor || 0,
@@ -85,6 +102,8 @@ function listItem(doc, user) {
     currencySymbol: currencySymbol(code),
     businessName: snap.businessName || 'Business',
     businessLogoUrl: snap.logoUrl || null,
+    /** Frozen seller branding/layout for the receipt thumbnail (grid view). */
+    preview: previewFromSnapshot(snap),
     autoMatched: !!auto,
     savedManually,
     source: auto || 'saved',
@@ -172,7 +191,7 @@ async function listBuyerReceipts(user, query = {}) {
     .sort(sort)
     .limit(limit + 1)
     .select(
-      'documentType invoiceNumber receiptNumber status issueDate dueDate grandTotalMinor amountPaidMinor balanceDueMinor customer.phone customer.email businessSnapshot.businessName businessSnapshot.logoUrl businessSnapshot.currencyCode publicSlug shareRevoked savedByUserIds finalizedAt createdAt'
+      'documentType invoiceNumber receiptNumber status issueDate dueDate grandTotalMinor amountPaidMinor balanceDueMinor customer.phone customer.email businessSnapshot.businessName businessSnapshot.tagline businessSnapshot.logoUrl businessSnapshot.currencyCode businessSnapshot.templateConfig.layoutStyle businessSnapshot.templateConfig.primaryColor businessSnapshot.templateConfig.headerAlignment businessSnapshot.templateConfig.showWatermark businessSnapshot.templateConfig.showBorderGrid publicSlug shareRevoked savedByUserIds finalizedAt createdAt'
     )
     .lean();
   if (!cursor) docsQuery.skip((page - 1) * limit);
