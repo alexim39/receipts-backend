@@ -428,8 +428,45 @@ describe('Plan entitlements, tiers & trial', () => {
     expect(ent.limits.monthlyInvoices).toBeNull();
     expect(ent.features).toMatchObject({ customBranding: true, smsSharing: true, automatedReminders: true, hideFooter: true });
     expect(ent.trial.daysLeft).toBe(13);
+    expect(ent.trial.endsToday).toBe(false);
+    expect(ent.trial.expired).toBe(false);
     expect(ent.trial.available).toBe(false);
 
+    // Calendar-day countdown (WAT): 13 days + 5 hours remaining is shown as 13 days left, not 14.
+    // (The old Math.ceil calculation showed 14 for most of the day after sign-up.)
+    const mid = entitlements.resolveEntitlements(
+      { ...trialUser, trialEndsAt: new Date(now.getTime() + 13 * DAY + 5 * 3600000) },
+      now
+    );
+    expect(mid.trial.daysLeft).toBe(13);
+    expect(mid.trial.endsToday).toBe(false);
+    expect(entitlements.trialCalendarDaysLeft(mid.trial.endsAt, now)).toBe(13);
+
+    // Demo Trader scenario: signed up 2026-12-30T13:54:56Z (14:54 WAT), checked 2026-12-31T08:18:54Z
+    // → the next calendar day shows 13 days left (not 14) with the same fixed end date.
+    const demo = entitlements.resolveEntitlements(
+      {
+        plan: 'free',
+        trialUsedAt: true,
+        trialStartedAt: new Date('2026-12-30T13:54:56.496Z'),
+        trialEndsAt: new Date('2027-01-13T13:54:56.496Z'),
+      },
+      new Date('2026-12-31T08:18:54.785Z')
+    );
+    expect(demo.isTrial).toBe(true);
+    expect(demo.trial.daysLeft).toBe(13);
+    expect(demo.trial.endsToday).toBe(false);
+    expect(new Date(demo.trial.endsAt).toISOString()).toBe('2027-01-13T13:54:56.496Z');
+
+    // Final calendar day (still active) → "ends today".
+    const lastDay = entitlements.resolveEntitlements({ ...trialUser, trialEndsAt: new Date(now.getTime() + 6 * 3600000) }, now);
+    expect(lastDay.isTrial).toBe(true);
+    expect(lastDay.effectivePlan).toBe('pro');
+    expect(lastDay.trial.daysLeft).toBe(0);
+    expect(lastDay.trial.endsToday).toBe(true);
+    expect(lastDay.trial.expired).toBe(false);
+
+    // After expiry: back on Free, Pro features locked, trial marked expired and cannot be restarted.
     const expired = entitlements.resolveEntitlements({ ...trialUser, trialEndsAt: new Date(now.getTime() - 1000) }, now);
     expect(expired.isTrial).toBe(false);
     expect(expired.effectivePlan).toBe('free');
@@ -437,6 +474,9 @@ describe('Plan entitlements, tiers & trial', () => {
     expect(expired.features.customBranding).toBe(false);
     expect(expired.features.hideFooter).toBe(false);
     expect(expired.trial.available).toBe(false);
+    expect(expired.trial.daysLeft).toBe(0);
+    expect(expired.trial.endsToday).toBe(false);
+    expect(expired.trial.expired).toBe(true);
   });
 
   it('distinguishes Starter, Pro and Business features and keeps legacy Pro accounts active', () => {

@@ -180,6 +180,25 @@ function isTrialActive(user, now = new Date()) {
   return user.plan === 'free' && !!user.trialEndsAt && new Date(user.trialEndsAt).getTime() > now.getTime();
 }
 
+const WAT_OFFSET_MS = 60 * 60 * 1000; // Africa/Lagos = UTC+1 (no DST)
+
+/**
+ * Calendar day number in Africa/Lagos (whole days since epoch in WAT).
+ * Used so the trial countdown decrements the day after sign-up (not 24h later) and shows
+ * "ends today" on the final calendar day.
+ */
+function watDayNumber(date) {
+  return Math.floor((date.getTime() + WAT_OFFSET_MS) / 86400000);
+}
+
+/** Whole WAT calendar days remaining until the trial ends (0 = ends today, while still active). */
+function trialCalendarDaysLeft(trialEndsAt, now = new Date()) {
+  if (!trialEndsAt) return 0;
+  const end = new Date(trialEndsAt);
+  if (Number.isNaN(end.getTime())) return 0;
+  return Math.max(0, watDayNumber(end) - watDayNumber(now));
+}
+
 /**
  * Resolve everything the API and UI need to know about a user's plan.
  * Pure function — safe to call from serializers, middleware and jobs.
@@ -192,6 +211,7 @@ function resolveEntitlements(user, now = new Date()) {
   const def = planDef(effectivePlan);
   const trialEndsAt = user && user.trialEndsAt ? new Date(user.trialEndsAt) : null;
   const trialUsed = !!(user && user.trialUsedAt);
+  const trialDaysLeft = trialActive ? trialCalendarDaysLeft(trialEndsAt, now) : 0;
 
   return {
     plan: rawPlan,
@@ -218,7 +238,11 @@ function resolveEntitlements(user, now = new Date()) {
       used: trialUsed,
       startedAt: user && user.trialStartedAt ? user.trialStartedAt : null,
       endsAt: user && user.trialEndsAt ? user.trialEndsAt : null,
-      daysLeft: trialActive ? Math.max(0, Math.ceil((trialEndsAt.getTime() - now.getTime()) / 86400000)) : 0,
+      // Whole WAT calendar days remaining: 14 on sign-up day, 13 the next day, … 0 on the final day.
+      daysLeft: trialDaysLeft,
+      endsToday: trialActive && trialDaysLeft === 0,
+      // True once a sign-up trial has run out and the account is back on its own (Free) plan.
+      expired: !trialActive && trialUsed && rawPlan === 'free' && !!trialEndsAt,
       available: rawPlan === 'free' && !trialUsed && !trialActive,
     },
   };
@@ -271,6 +295,7 @@ module.exports = {
   tierPeriodDays,
   isPaidActive,
   isTrialActive,
+  trialCalendarDaysLeft,
   resolveEntitlements,
   canUse,
   hasUnlimitedInvoices,

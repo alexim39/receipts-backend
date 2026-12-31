@@ -1627,6 +1627,10 @@ describe('Pricing tiers & 14-day Pro trial', () => {
   it('enrols every new account in the trial at sign-up (one trial per account; manual start is a no-op)', async () => {
     const u = await registerAndVerify();
     expect(u.user.entitlements.isTrial).toBe(true);
+    // Sign-up day shows the full 14 calendar days left (WAT); it decrements on the next calendar day.
+    expect(u.user.entitlements.trial.daysLeft).toBe(14);
+    expect(u.user.entitlements.trial.endsToday).toBe(false);
+    expect(u.user.entitlements.trial.expired).toBe(false);
 
     const stored = await User.findOne({ phone: u.normalizedPhone }).lean();
     expect(stored.plan).toBe('free');
@@ -1635,6 +1639,16 @@ describe('Pricing tiers & 14-day Pro trial', () => {
     const ends = new Date(stored.trialEndsAt).getTime();
     expect(ends).toBeGreaterThan(Date.now() + 13 * 86400000);
     expect(ends).toBeLessThanOrEqual(Date.now() + 14 * 86400000 + 5000);
+    // The end date is fixed at sign-up + 14 days — never recomputed from "now".
+    expect(ends - new Date(stored.trialStartedAt).getTime()).toBe(14 * 86400000);
+
+    // Logging in again never resets or extends the sign-up trial.
+    const relogin = await api().post('/api/v1/auth/login').send({ identifier: u.phone, password: u.password });
+    expect(relogin.status).toBe(200);
+    expect(new Date(relogin.body.user.entitlements.trial.endsAt).getTime()).toBe(ends);
+    const meAgain = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(new Date(meAgain.body.user.entitlements.trial.endsAt).getTime()).toBe(ends);
+    expect(meAgain.body.user.entitlements.trial.daysLeft).toBe(14);
 
     // Legacy/manual start endpoint: already active → no-op, never a second trial.
     const start = await api().post('/api/v1/payments/trial').set(auth(u.token));
