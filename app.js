@@ -123,6 +123,54 @@ async function ensureDefaultOgImage() {
   }
 }
 
+/**
+ * SHA-256 hashes of executable inline <script> blocks in the built Angular index files
+ * (Angular emits a small inline event-dispatch contract + jsaction bootstrap). Allowing them by
+ * hash keeps `script-src 'self'` strict while preventing CSP violations on prerendered pages.
+ */
+const inlineScriptHashesCache = new Map();
+function inlineScriptHashesFor(file) {
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return [];
+  }
+  const cached = inlineScriptHashesCache.get(file);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.hashes;
+  let html = '';
+  try {
+    html = fs.readFileSync(file, 'utf8');
+  } catch {
+    return [];
+  }
+  const hashes = new Set();
+  const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+  let match;
+  while ((match = re.exec(html))) {
+    const attrs = match[1] || '';
+    if (/\bsrc\s*=/i.test(attrs)) continue;
+    const type = (attrs.match(/\btype\s*=\s*["']?([^"'\s>]+)/i) || [])[1] || '';
+    if (type && !/^(text\/javascript|application\/javascript|module)$/i.test(type)) continue;
+    const body = match[2] || '';
+    if (!body.trim()) continue;
+    hashes.add(crypto.createHash('sha256').update(body, 'utf8').digest('base64'));
+  }
+  const result = [...hashes];
+  inlineScriptHashesCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, hashes: result });
+  return result;
+}
+
+function inlineScriptCspSources() {
+  const dir = frontendDistDir();
+  if (!dir) return '';
+  const all = new Set();
+  for (const name of ['index.html', 'index.csr.html']) {
+    for (const hash of inlineScriptHashesFor(path.join(dir, name))) all.add(hash);
+  }
+  return [...all].map((hash) => `'sha256-${hash}'`).join(' ');
+}
+
 function createApp() {
   const app = express();
   app.disable('x-powered-by');
@@ -131,6 +179,8 @@ function createApp() {
   // Allow receipt images from Cloudinary (business logos, stamps/signatures) under the strict CSP.
   // `connect-src` must include Cloudinary too: the Angular service worker re-fetches <img> requests
   // through fetch(), which is governed by connect-src (otherwise it falls back to default-src 'self').
+  // Inline scripts emitted by the Angular build are allowed by their SHA-256 hashes (recomputed when
+  // the built index files change, so dev rebuilds never leave stale hashes behind).
   const cspDefaults = helmet.contentSecurityPolicy.getDefaultDirectives();
   app.use(
     helmet({
@@ -138,6 +188,7 @@ function createApp() {
       contentSecurityPolicy: {
         directives: {
           ...cspDefaults,
+          'script-src': ["'self'", () => inlineScriptCspSources()],
           'img-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
           'connect-src': ["'self'", 'https://res.cloudinary.com', 'https://api.cloudinary.com'],
         },
