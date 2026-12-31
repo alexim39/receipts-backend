@@ -18,6 +18,7 @@
     "make-pro": "node scripts/make-pro.js",
     "make-admin": "node scripts/make-admin.js",
     "sms:check": "node scripts/sms-check.js",
+    "paystack:webhook": "node scripts/paystack-webhook.js",
     "lookup": "node scripts/lookup.js"
   },
   "dependencies": {

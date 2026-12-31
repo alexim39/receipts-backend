@@ -25,7 +25,7 @@ const notifications = require('./notification.service');
 const { AppError } = require('../utils/AppError');
 const { summarizePayments } = require('../utils/money');
 const { nextNumber } = require('../utils/counter');
-const { clientUrl } = require('../utils/constants');
+const { paystackCallbackBaseUrl } = require('../utils/constants');
 const { resolveEntitlements } = require('./entitlements');
 const paystack = require('./paystack.service');
 const { getPublicState } = require('./invoice.service');
@@ -379,7 +379,7 @@ async function startOnlinePaymentForInvoice(inv, options = {}) {
     options.payerEmail ||
     (inv.customer && inv.customer.email) ||
     `payer-${String(inv.publicSlug || 'invoice').slice(0, 16)}@receipts.online`;
-  const callbackUrl = options.callbackUrl || `${clientUrl()}/v/${inv.publicSlug}`;
+  const callbackUrl = options.callbackUrl || `${paystackCallbackBaseUrl()}/v/${inv.publicSlug}`;
 
   const payload = {
     email,

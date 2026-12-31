@@ -12,7 +12,7 @@
 const mongoose = require('mongoose');
 const Invoice = require('../models/Invoice');
 const { AppError } = require('../utils/AppError');
-const { currencySymbol, clientUrl } = require('../utils/constants');
+const { currencySymbol, paystackCallbackBaseUrl } = require('../utils/constants');
 const { publicInvoicePayload, claimInvoicePayment } = require('./invoice.service');
 const onlinePayments = require('./onlinePayment.service');
 
@@ -217,7 +217,7 @@ async function startBuyerReceiptPayment(user, id) {
     throw new AppError(409, 'INVOICE_ALREADY_PAID', 'This invoice has already been paid. Thank you!');
   }
   return onlinePayments.startOnlinePaymentForInvoice(inv, {
-    callbackUrl: `${clientUrl()}/receipts/${inv._id}`,
+    callbackUrl: `${paystackCallbackBaseUrl()}/receipts/${inv._id}`,
     payerEmail: user.email || '',
   });
 }

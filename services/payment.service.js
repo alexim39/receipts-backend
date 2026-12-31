@@ -5,7 +5,7 @@ const PlanOrder = require('../models/PlanOrder');
 const planService = require('./plan.service');
 const { tierPriceMinor, tierPeriodDays } = require('./entitlements');
 const { AppError } = require('../utils/AppError');
-const { proPriceNgn, clientUrl, PAID_PLAN_IDS } = require('../utils/constants');
+const { proPriceNgn, paystackCallbackBaseUrl, PAID_PLAN_IDS } = require('../utils/constants');
 const { safeUser } = require('../utils/user');
 const paystack = require('./paystack.service');
 const onlinePayments = require('./onlinePayment.service');
@@ -18,6 +18,7 @@ function normalizeOrder(body = {}) {
 
 const paystackConfigured = paystack.paystackConfigured;
 const verifyWebhookSignature = paystack.verifyWebhookSignature;
+const verifyWebhookRequest = paystack.verifyWebhookRequest;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -204,7 +205,7 @@ async function initializeUpgrade(user, body = {}) {
         amountDueMinor: quote.amountDueMinor,
         creditMinor: quote.creditMinor,
       },
-      callback_url: `${clientUrl()}/upgrade?reference=${reference}`,
+      callback_url: `${paystackCallbackBaseUrl()}/upgrade?reference=${reference}`,
     });
     if (!data || !data.authorization_url) {
       throw new Error('Paystack did not return an authorization_url');
@@ -434,6 +435,7 @@ module.exports = {
   initializeUpgrade,
   verifyUpgrade,
   verifyWebhookSignature,
+  verifyWebhookRequest,
   processWebhookEvent,
   orderSummary,
   proPriceNgn,

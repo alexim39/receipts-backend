@@ -20,7 +20,7 @@ const { getPublicState } = require('./services/invoice.service');
 const { buildInvoiceOgMeta, injectOgIntoHtml, escapeHtml } = require('./utils/ogMeta');
 const { renderInvoiceOgCard } = require('./utils/ogCard');
 const seo = require('./utils/seo');
-const { processWebhookEvent, verifyWebhookSignature, paystackConfigured } = require('./services/payment.service');
+const { processWebhookEvent, verifyWebhookRequest, paystackConfigured } = require('./services/payment.service');
 const { smsStatus } = require('./utils/sms');
 const { smtpConfigured } = require('./utils/emailService');
 const { isCloudinaryEnabled } = require('./utils/storage');
@@ -167,9 +167,8 @@ function createApp() {
     '/api/v1/payments/webhook',
     express.raw({ type: '*/*', limit: '1mb' }),
     asyncHandler(async (req, res) => {
-      const signature = req.headers['x-paystack-signature'];
       const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
-      if (!verifyWebhookSignature(raw, signature)) {
+      if (!verifyWebhookRequest(raw, req.headers)) {
         throw new AppError(401, 'UNAUTHORIZED', 'Invalid webhook signature.');
       }
       let event;

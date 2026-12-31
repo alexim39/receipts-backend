@@ -13,6 +13,7 @@ import og from '../utils/ogMeta.js';
 import sms from '../utils/sms.js';
 import entitlements from '../services/entitlements.js';
 import planService from '../services/plan.service.js';
+import paystack from '../services/paystack.service.js';
 import templates from '../utils/templates.js';
 import invoiceService from '../services/invoice.service.js';
 import constants from '../utils/constants.js';
@@ -910,6 +911,82 @@ describe('public base URL', () => {
       else process.env.APP_BASE_URL = prevApp;
       if (prevClient === undefined) delete process.env.CLIENT_URL;
       else process.env.CLIENT_URL = prevClient;
+    }
+  });
+
+  it('allows PAYSTACK_CALLBACK_BASE_URL to override only Paystack return URLs for local/tunnel testing', () => {
+    const prevApp = process.env.APP_BASE_URL;
+    const prevCallback = process.env.PAYSTACK_CALLBACK_BASE_URL;
+    try {
+      process.env.APP_BASE_URL = 'https://receipts.online';
+      delete process.env.PAYSTACK_CALLBACK_BASE_URL;
+      expect(constants.paystackCallbackBaseUrl()).toBe('https://receipts.online');
+      expect(constants.clientUrl()).toBe('https://receipts.online');
+      process.env.PAYSTACK_CALLBACK_BASE_URL = 'http://localhost:4200/';
+      expect(constants.paystackCallbackBaseUrl()).toBe('http://localhost:4200');
+      expect(constants.clientUrl()).toBe('https://receipts.online'); // canonical links unchanged
+    } finally {
+      if (prevApp === undefined) delete process.env.APP_BASE_URL;
+      else process.env.APP_BASE_URL = prevApp;
+      if (prevCallback === undefined) delete process.env.PAYSTACK_CALLBACK_BASE_URL;
+      else process.env.PAYSTACK_CALLBACK_BASE_URL = prevCallback;
+    }
+  });
+});
+
+describe('Paystack webhook signatures (Paystack-Signature + legacy X-Paystack-Signature)', () => {
+  it('verifies the signing-secret header, rejects tampering/stale timestamps, and supports rotation', () => {
+    const raw = Buffer.from(JSON.stringify({ event: 'charge.success', data: { reference: 'ro_test_1', amount: 19500000 } }));
+    const secret = 'whsec_test_secret';
+    const t = 1760270400;
+    const sign = (ts, sec = secret) => crypto.createHmac('sha512', sec).update(`${ts}.`).update(raw).digest('hex');
+    const header = `t=${t},v1=whk_primary:${sign(t)}`;
+    expect(paystack.verifyPaystackSignatureHeader(raw, header, [secret], t)).toBe('whk_primary');
+    expect(paystack.verifyPaystackSignatureHeader(raw, header, [secret], t + 300)).toBe('whk_primary');
+    expect(paystack.verifyPaystackSignatureHeader(raw, header, [secret], t + 301)).toBeNull(); // stale replay
+    expect(paystack.verifyPaystackSignatureHeader(raw, header, ['whsec_wrong'], t)).toBeNull();
+    expect(paystack.verifyPaystackSignatureHeader(raw, header, [], t)).toBeNull();
+    expect(paystack.verifyPaystackSignatureHeader(raw, 't=abc,v1=whk:zz', [secret], t)).toBeNull();
+    // Secret rotation: two v1 entries, the second signed with the new secret.
+    const rotated = `t=${t},v1=whk_old:${sign(t, 'whsec_old')},v1=whk_new:${sign(t, 'whsec_new')}`;
+    expect(paystack.verifyPaystackSignatureHeader(raw, rotated, ['whsec_new'], t)).toBe('whk_new');
+    expect(paystack.verifyPaystackSignatureHeader(raw, rotated, ['whsec_old', 'whsec_new'], t)).toBe('whk_old');
+    // Tampered body fails.
+    expect(paystack.verifyPaystackSignatureHeader(Buffer.from(raw.toString().replace('19500000', '100')), header, [secret], t)).toBeNull();
+  });
+
+  it('verifyWebhookRequest prefers Paystack-Signature, requires PAYSTACK_WEBHOOK_SECRET for it, and falls back to legacy only when absent', () => {
+    const prevWebhookSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
+    const prevSecret = process.env.PAYSTACK_SECRET_KEY;
+    const prevLegacy = process.env.PAYSTACKTOKEN;
+    try {
+      const raw = Buffer.from(JSON.stringify({ event: 'charge.success', data: { reference: 'ro_test_2' } }));
+      const t = 1760270400;
+      const whsec = 'whsec_test_secret';
+      const newHeader = `t=${t},v1=whk_test:${crypto.createHmac('sha512', whsec).update(`${t}.`).update(raw).digest('hex')}`;
+      process.env.PAYSTACK_SECRET_KEY = 'sk_test_unit_secret';
+      process.env.PAYSTACKTOKEN = '';
+      process.env.PAYSTACK_WEBHOOK_SECRET = whsec;
+      expect(paystack.verifyWebhookRequest(raw, { 'paystack-signature': newHeader }, t)).toBe(true);
+      expect(paystack.verifyWebhookRequest(raw, { 'PaYsTaCk-SiGnAtUrE': newHeader }, t)).toBe(true);
+      expect(paystack.verifyWebhookRequest(raw, { 'paystack-signature': `t=${t},v1=whk_test:${'0'.repeat(128)}` }, t)).toBe(false);
+      // If the new header is present but invalid, a valid legacy header must NOT rescue it.
+      const legacy = crypto.createHmac('sha512', 'sk_test_unit_secret').update(raw).digest('hex');
+      expect(paystack.verifyWebhookRequest(raw, { 'paystack-signature': `t=${t},v1=whk_test:${'0'.repeat(128)}`, 'x-paystack-signature': legacy }, t)).toBe(false);
+      // If no signing secret is configured, a Paystack-Signature header cannot be verified.
+      delete process.env.PAYSTACK_WEBHOOK_SECRET;
+      expect(paystack.verifyWebhookRequest(raw, { 'paystack-signature': newHeader }, t)).toBe(false);
+      // Legacy header still works when Paystack-Signature is absent.
+      expect(paystack.verifyWebhookRequest(raw, { 'x-paystack-signature': legacy }, t)).toBe(true);
+      expect(paystack.verifyWebhookRequest(raw, { 'x-paystack-signature': 'bad' }, t)).toBe(false);
+      expect(paystack.verifyWebhookRequest(raw, {}, t)).toBe(false);
+    } finally {
+      if (prevWebhookSecret === undefined) delete process.env.PAYSTACK_WEBHOOK_SECRET;
+      else process.env.PAYSTACK_WEBHOOK_SECRET = prevWebhookSecret;
+      if (prevSecret === undefined) delete process.env.PAYSTACK_SECRET_KEY;
+      else process.env.PAYSTACK_SECRET_KEY = prevSecret;
+      if (prevLegacy === undefined) delete process.env.PAYSTACKTOKEN;
+      else process.env.PAYSTACKTOKEN = prevLegacy;
     }
   });
 });

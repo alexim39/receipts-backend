@@ -768,6 +768,46 @@ describe('Plans, quota & upgrade', () => {
     const me2 = await api().get('/api/v1/auth/me').set(auth(u.token));
     expect(new Date(me2.body.user.planRenewsAt).getTime()).toBe(renewsAt);
   });
+
+  it('verifies the current Paystack-Signature header (whsec signing secret) and rejects tampered/expired signatures', async () => {
+    const prev = process.env.PAYSTACK_WEBHOOK_SECRET;
+    process.env.PAYSTACK_WEBHOOK_SECRET = 'whsec_test_endpoint';
+    try {
+      const raw = JSON.stringify({ event: 'ping', data: { id: 555001, ok: true } });
+      const t = Math.floor(Date.now() / 1000);
+      const hex = crypto.createHmac('sha512', 'whsec_test_endpoint').update(`${t}.${raw}`).digest('hex');
+      const signed = await api()
+        .post('/api/v1/payments/webhook')
+        .set('Content-Type', 'application/json')
+        .set('paystack-signature', `t=${t},v1=whk_test_endpoint:${hex}`)
+        .send(raw);
+      expect(signed.status).toBe(200);
+      expect(signed.body.received).toBe(true);
+
+      // Valid legacy header must not rescue a request whose Paystack-Signature header is invalid.
+      const legacy = crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(raw).digest('hex');
+      const tampered = await api()
+        .post('/api/v1/payments/webhook')
+        .set('Content-Type', 'application/json')
+        .set('paystack-signature', `t=${t},v1=whk_test_endpoint:${'0'.repeat(128)}`)
+        .set('x-paystack-signature', legacy)
+        .send(raw);
+      expect(tampered.status).toBe(401);
+
+      // Stale timestamp (older than 300s) is rejected as a replay.
+      const oldT = t - 600;
+      const oldHex = crypto.createHmac('sha512', 'whsec_test_endpoint').update(`${oldT}.${raw}`).digest('hex');
+      const stale = await api()
+        .post('/api/v1/payments/webhook')
+        .set('Content-Type', 'application/json')
+        .set('paystack-signature', `t=${oldT},v1=whk_test_endpoint:${oldHex}`)
+        .send(raw);
+      expect(stale.status).toBe(401);
+    } finally {
+      if (prev === undefined) delete process.env.PAYSTACK_WEBHOOK_SECRET;
+      else process.env.PAYSTACK_WEBHOOK_SECRET = prev;
+    }
+  });
 });
 
 describe('Buyer wallet (My receipts) — receipts from every seller in one place', () => {

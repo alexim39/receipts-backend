@@ -80,6 +80,17 @@ function clientUrl() {
   return raw.split(',')[0].trim().replace(/\/$/, '');
 }
 
+/**
+ * Base URL Paystack returns customers to after checkout. Defaults to clientUrl() (the canonical
+ * APP_BASE_URL), but can be overridden for local/staging testing (e.g. http://localhost:4200 or
+ * an HTTPS tunnel) without changing canonical share links/OG URLs.
+ */
+function paystackCallbackBaseUrl() {
+  const explicit = String(process.env.PAYSTACK_CALLBACK_BASE_URL || '').trim();
+  const raw = explicit || clientUrl();
+  return raw.split(',')[0].trim().replace(/\/$/, '');
+}
+
 module.exports = {
   CURRENCY_CODES,
   CURRENCY_SYMBOLS,
@@ -108,4 +119,5 @@ module.exports = {
   proPriceMinor,
   isProd,
   clientUrl,
+  paystackCallbackBaseUrl,
 };
