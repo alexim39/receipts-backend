@@ -8,6 +8,9 @@ const {
   listBuyerReceipts,
   getBuyerReceipt,
   buyerReceiptPdf,
+  startBuyerReceiptPayment,
+  verifyBuyerReceiptPayment,
+  claimBuyerReceiptPayment,
   buyerLookup,
   saveBuyerReceipt,
   unsaveBuyerReceipt,
@@ -65,6 +68,30 @@ router.get(
   '/receipts/:id',
   asyncHandler(async (req, res) => {
     res.json(await getBuyerReceipt(req.user, req.params.id));
+  })
+);
+
+/* POST /api/v1/buyer/receipts/:id/pay — start a Paystack checkout for this wallet receipt */
+router.post(
+  '/receipts/:id/pay',
+  asyncHandler(async (req, res) => {
+    res.json(await startBuyerReceiptPayment(req.user, req.params.id));
+  })
+);
+
+/* GET /api/v1/buyer/receipts/:id/payments/verify/:reference — confirm checkout + refresh wallet receipt */
+router.get(
+  '/receipts/:id/payments/verify/:reference',
+  asyncHandler(async (req, res) => {
+    res.json(await verifyBuyerReceiptPayment(req.user, req.params.id, req.params.reference));
+  })
+);
+
+/* POST /api/v1/buyer/receipts/:id/claim-payment — "I've sent payment" from My receipts */
+router.post(
+  '/receipts/:id/claim-payment',
+  asyncHandler(async (req, res) => {
+    res.json(await claimBuyerReceiptPayment(req.user, req.params.id));
   })
 );
 

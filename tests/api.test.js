@@ -1513,6 +1513,244 @@ describe('Pricing tiers & 14-day Pro trial', () => {
     // Backwards-compatible keys for older clients.
     expect(pricing.body.free.limit).toBe(10);
     expect(pricing.body.pro.features[0]).toBe('All free tier features');
+
+    // Template catalogue: 3 base designs, 5 Pro designs (8 on Pro) and 2 Business-exclusive designs (10 on Business).
+    const allTemplateIds = [
+      'classic-booklet',
+      'modern-corporate',
+      'thermal-pos',
+      'metro-minimal',
+      'emerald-bold',
+      'executive-letterhead',
+      'global-invoice',
+      'studio-serif',
+      'heritage-booklet',
+      'noir-prestige',
+    ];
+    expect(pricing.body.templates.map((t) => t.id)).toEqual(allTemplateIds);
+    expect(pricing.body.templates).toHaveLength(10);
+    expect(pricing.body.templates.find((t) => t.id === 'emerald-bold')).toMatchObject({
+      requiredPlan: 'pro',
+      badge: 'PRO',
+      printFamily: 'a4',
+    });
+    expect(pricing.body.templates.find((t) => t.id === 'global-invoice')).toMatchObject({
+      requiredPlan: 'pro',
+      badge: 'PRO',
+      printFamily: 'a4',
+    });
+    expect(pricing.body.templates.find((t) => t.id === 'studio-serif')).toMatchObject({
+      requiredPlan: 'pro',
+      badge: 'PRO',
+      printFamily: 'a4',
+    });
+    expect(pricing.body.templates.find((t) => t.id === 'heritage-booklet')).toMatchObject({
+      requiredPlan: 'business',
+      badge: 'BUSINESS',
+      printFamily: 'a4',
+    });
+    expect(pricing.body.templates.find((t) => t.id === 'noir-prestige')).toMatchObject({
+      requiredPlan: 'business',
+      badge: 'BUSINESS',
+      printFamily: 'a4',
+    });
+    expect(starter.templates).toEqual(['classic-booklet', 'modern-corporate', 'thermal-pos']);
+    expect(pro.templates).toEqual([
+      'classic-booklet',
+      'modern-corporate',
+      'thermal-pos',
+      'metro-minimal',
+      'emerald-bold',
+      'executive-letterhead',
+      'global-invoice',
+      'studio-serif',
+    ]);
+    expect(pro.templates).toHaveLength(8);
+    expect(business.templates).toEqual(allTemplateIds);
+    expect(business.templates).toHaveLength(10);
+    expect(pro.features.some((f) => /8 receipt designs/i.test(f))).toBe(true);
+    expect(business.features.some((f) => /10 receipt designs/i.test(f))).toBe(true);
+  });
+
+  it('gates Pro & Business receipt designs server-side, falls back to Classic after expiry, and restores saved designs on upgrade', async () => {
+    const u = await registerAndVerify();
+    const baseTemplate = businessPayload().templateConfig;
+
+    // 1) Fresh account = active Pro trial → Pro designs can be saved; Business-only Heritage is rejected.
+    const trialSet = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'metro-minimal' } }));
+    expect(trialSet.status).toBe(200);
+    expect(trialSet.body.business.templateConfig.layoutStyle).toBe('metro-minimal');
+
+    // All 5 Pro-only designs work during the trial (Global Invoice & Studio Serif included).
+    for (const proLayout of ['global-invoice', 'studio-serif']) {
+      const res = await api()
+        .put('/api/v1/business')
+        .set(auth(u.token))
+        .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: proLayout } }));
+      expect(res.status).toBe(200);
+      expect(res.body.business.templateConfig.layoutStyle).toBe(proLayout);
+    }
+    // Business-exclusive Noir Prestige is locked during a Pro trial, just like Heritage Booklet.
+    const trialNoir = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'noir-prestige' } }));
+    expect(trialNoir.status).toBe(403);
+    expect(trialNoir.body.error.meta).toMatchObject({ template: 'noir-prestige', requiredPlan: 'business' });
+    // Restore Metro Minimal for the downgrade/upgrade scenario below.
+    const backToMetro = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'metro-minimal' } }));
+    expect(backToMetro.status).toBe(200);
+
+    const trialHeritage = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'heritage-booklet' } }));
+    expect(trialHeritage.status).toBe(403);
+    expect(trialHeritage.body.error.code).toBe('PRO_FEATURE');
+    expect(trialHeritage.body.error.message).toMatch(/Heritage Booklet is a Business design/i);
+    expect(trialHeritage.body.error.meta).toMatchObject({
+      feature: 'template',
+      template: 'heritage-booklet',
+      requiredPlan: 'business',
+    });
+    // Rejected selection did not overwrite the saved design.
+    const stillLagos = await api().get('/api/v1/business').set(auth(u.token));
+    expect(stillLagos.body.business.templateConfig.layoutStyle).toBe('metro-minimal');
+
+    // Invalid template ids are rejected by schema validation.
+    const invalidLayout = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'made-up-layout' } }));
+    expect(invalidLayout.status).toBe(422);
+
+    // 2) Invoice issued during the trial freezes the Pro design.
+    const inv1 = await createInvoice(u.token, {
+      items: [{ description: 'Android smartphone (128GB)', quantity: 1, unitPriceMinor: 18500000 }],
+      discountMinor: 0,
+    });
+    expect(inv1.status).toBe(201);
+    expect(inv1.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('metro-minimal');
+
+    // 3) Trial expires → account resolves to Free. Saved profile keeps Metro Minimal, but new invoices fall back to Classic.
+    await endTrial(u);
+    const meFree = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(meFree.body.user.entitlements.effectivePlan).toBe('free');
+    expect(meFree.body.user.entitlements.features).toMatchObject({ premiumTemplates: false, businessTemplates: false });
+    const inv2 = await createInvoice(u.token, {
+      items: [{ description: 'Phone charger (fast charge)', quantity: 1, unitPriceMinor: 450000 }],
+      discountMinor: 0,
+    });
+    expect(inv2.status).toBe(201);
+    expect(inv2.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('classic-booklet');
+    // The earlier invoice keeps the design it was issued with.
+    const inv1After = await api().get(`/api/v1/invoices/${inv1.body.invoice.id}`).set(auth(u.token));
+    expect(inv1After.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('metro-minimal');
+    expect((await api().get('/api/v1/business').set(auth(u.token))).body.business.templateConfig.layoutStyle).toBe('metro-minimal');
+
+    // 4) Downgraded account may keep its already-saved premium design while editing other details...
+    const keepSaved = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(
+        businessPayload({
+          tagline: 'Phones, chargers & repairs',
+          templateConfig: {
+            ...baseTemplate,
+            layoutStyle: 'metro-minimal',
+            bankDetails: { bankName: 'GTBank', accountName: 'Gadget Hub', accountNumber: '0123456789' },
+          },
+        })
+      );
+    expect(keepSaved.status).toBe(200);
+    expect(keepSaved.body.business.tagline).toBe('Phones, chargers & repairs');
+    expect(keepSaved.body.business.templateConfig.layoutStyle).toBe('metro-minimal');
+    expect(keepSaved.body.business.templateConfig.bankDetails.accountNumber).toBe('0123456789');
+
+    // ...but cannot newly switch to another locked Pro design.
+    const freeSwitch = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'emerald-bold' } }));
+    expect(freeSwitch.status).toBe(403);
+    expect(freeSwitch.body.error.code).toBe('PRO_FEATURE');
+    expect(freeSwitch.body.error.message).toMatch(/Emerald Bold is a Pro design/i);
+    expect(freeSwitch.body.error.meta).toMatchObject({ feature: 'template', template: 'emerald-bold', requiredPlan: 'pro' });
+
+    // 5) Upgrade to Pro → the saved Metro Minimal design applies to new invoices again; Heritage stays locked.
+    const toPro = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'pro' });
+    expect(toPro.status).toBe(200);
+    const inv3 = await createInvoice(u.token, {
+      items: [{ description: 'Earphones', quantity: 1, unitPriceMinor: 300000 }],
+      discountMinor: 0,
+    });
+    expect(inv3.status).toBe(201);
+    expect(inv3.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('metro-minimal');
+    const proHeritage = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'heritage-booklet' } }));
+    expect(proHeritage.status).toBe(403);
+    expect(proHeritage.body.error.meta.requiredPlan).toBe('business');
+
+    // 6) Upgrade to Business → Heritage Booklet can be saved and is frozen on new invoices.
+    const toBusiness = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'business' });
+    expect(toBusiness.status).toBe(200);
+    const businessSet = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'heritage-booklet' } }));
+    expect(businessSet.status).toBe(200);
+    expect(businessSet.body.business.templateConfig.layoutStyle).toBe('heritage-booklet');
+    const inv4 = await createInvoice(u.token, {
+      items: [{ description: 'Smart TV 43 inch', quantity: 1, unitPriceMinor: 32000000 }],
+      discountMinor: 0,
+    });
+    expect(inv4.status).toBe(201);
+    expect(inv4.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('heritage-booklet');
+
+    // Noir Prestige is also available on Business and frozen on new invoices.
+    const noirSet = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'noir-prestige' } }));
+    expect(noirSet.status).toBe(200);
+    expect(noirSet.body.business.templateConfig.layoutStyle).toBe('noir-prestige');
+    const inv5 = await createInvoice(u.token, {
+      items: [{ description: 'Noise-cancelling headphones', quantity: 1, unitPriceMinor: 25000000 }],
+      discountMinor: 0,
+    });
+    expect(inv5.status).toBe(201);
+    expect(inv5.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('noir-prestige');
+
+    // 7) Starter gets the 3 base designs only; Pro designs are rejected with requiredPlan 'pro'.
+    const starterUser = await registerAndVerify();
+    await endTrial(starterUser);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(starterUser.token)).send({ plan: 'starter' });
+    const starterDenied = await api()
+      .put('/api/v1/business')
+      .set(auth(starterUser.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'executive-letterhead' } }));
+    expect(starterDenied.status).toBe(403);
+    expect(starterDenied.body.error.message).toMatch(/Executive Letterhead is a Pro design/i);
+    expect(starterDenied.body.error.meta).toMatchObject({ template: 'executive-letterhead', requiredPlan: 'pro' });
+    const starterAllowed = await api()
+      .put('/api/v1/business')
+      .set(auth(starterUser.token))
+      .send(businessPayload({ templateConfig: { ...baseTemplate, layoutStyle: 'thermal-pos' } }));
+    expect(starterAllowed.status).toBe(200);
+    const starterInv = await createInvoice(starterUser.token, {
+      items: [{ description: 'Earphones', quantity: 1, unitPriceMinor: 300000 }],
+      discountMinor: 0,
+    });
+    expect(starterInv.status).toBe(201);
+    expect(starterInv.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('thermal-pos');
   });
 
   it('starts the one-time 14-day Pro trial automatically at sign-up, unlocks every Pro feature, then falls back to Free', async () => {
@@ -2421,6 +2659,126 @@ describe('Online invoice payments (Paystack split)', () => {
     expect(receiptNumber).toBeTruthy();
   });
 
+  it('lets a buyer pay online and report payment from My receipts, even after the public link is revoked', async () => {
+    const seller = await registerAndVerify({ fullName: 'Gadget Seller' });
+    await setupBusiness(seller.token);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(seller.token)).send({ plan: 'starter', trialUsed: true });
+    const buyer = await registerAndVerify({ fullName: 'Wallet Buyer', email: 'wallet-buyer@example.com' });
+
+    let lastInit = null;
+    mockPaystack(async ({ method, path, body }) => {
+      if (method === 'GET' && path === '/bank/resolve') {
+        return { status: true, data: { account_name: 'GADGET SELLER LIMITED', account_number: '0123456789' } };
+      }
+      if (method === 'POST' && path === '/subaccount') {
+        return { status: true, data: { subaccount_code: 'ACCT_buyer123', account_name: 'GADGET SELLER LIMITED', percentage_charge: body.percentage_charge } };
+      }
+      if (method === 'POST' && path === '/transaction/initialize') {
+        lastInit = body;
+        return { status: true, data: { authorization_url: 'https://checkout.paystack.com/buyer123', reference: body.reference } };
+      }
+      if (method === 'GET' && path.startsWith('/transaction/verify/')) {
+        const ref = decodeURIComponent(path.split('/').pop());
+        return {
+          status: true,
+          data: { id: 9101, status: 'success', reference: ref, amount: lastInit.amount, currency: 'NGN', metadata: lastInit.metadata, customer: { email: lastInit.email } },
+        };
+      }
+      throw new Error(`Unexpected Paystack call: ${method} ${path}`);
+    });
+
+    const connect = await api()
+      .put('/api/v1/business/payment-account')
+      .set(auth(seller.token))
+      .send({ bankCode: '057', accountNumber: '0123456789', bankName: 'Zenith Bank' });
+    expect(connect.status).toBe(200);
+
+    const issued = await createInvoice(seller.token, {
+      customer: { name: 'Wallet Buyer', phone: buyer.normalizedPhone, email: 'wallet-buyer@example.com' },
+      items: [{ description: 'Bluetooth speaker', quantity: 1, unitPriceMinor: 5000000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(issued.status).toBe(201);
+    const inv = issued.body.invoice;
+
+    // Buyer's wallet detail exposes the same live Pay online flag as the public link.
+    const detail = await api().get(`/api/v1/buyer/receipts/${inv.id}`).set(auth(buyer.token));
+    expect(detail.status).toBe(200);
+    expect(detail.body.invoice.status).toBe('UNPAID');
+    expect(detail.body.invoice.canPayOnline).toBe(true);
+    expect(detail.body.invoice.paymentClaimed).toBe(false);
+    expect((await api().get(`/api/v1/buyer/receipts/${inv.id}`).set(auth(seller.token))).status).toBe(404); // seller's own invoice is not in their wallet
+    expect((await api().post(`/api/v1/buyer/receipts/${inv.id}/pay`).set(auth(seller.token))).status).toBe(404);
+    expect((await api().post(`/api/v1/buyer/receipts/${inv.id}/pay`)).status).toBe(401);
+
+    // Seller stops the public link → /v/:slug is gone, but My receipts still lets the buyer pay and report payment.
+    const revoked = await api().post(`/api/v1/invoices/${inv.id}/revoke-link`).set(auth(seller.token));
+    expect(revoked.status).toBe(200);
+    expect((await api().get(`/api/v1/public/invoices/${inv.publicSlug}`)).status).toBe(410);
+    const stillInWallet = await api().get(`/api/v1/buyer/receipts/${inv.id}`).set(auth(buyer.token));
+    expect(stillInWallet.status).toBe(200);
+    expect(stillInWallet.body.receipt.linkActive).toBe(false);
+    expect(stillInWallet.body.invoice.canPayOnline).toBe(true);
+
+    // "I've sent payment" from My receipts.
+    expect((await api().post(`/api/v1/buyer/receipts/${inv.id}/claim-payment`).set(auth(seller.token))).status).toBe(404);
+    const claim = await api().post(`/api/v1/buyer/receipts/${inv.id}/claim-payment`).set(auth(buyer.token));
+    expect(claim.status).toBe(200);
+    expect(claim.body.claimed).toBe(true);
+    const claimedDetail = await api().get(`/api/v1/buyer/receipts/${inv.id}`).set(auth(buyer.token));
+    expect(claimedDetail.body.invoice.paymentClaimed).toBe(true);
+    expect(claimedDetail.body.invoice.status).toBe('UNPAID'); // still awaiting seller confirmation
+    const sellerView = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(seller.token));
+    expect(sellerView.body.invoice.paymentClaimed).toBe(true);
+
+    // Start Paystack checkout from My receipts → returns to /receipts/:id (not /v/:slug) with wallet email.
+    const pay = await api().post(`/api/v1/buyer/receipts/${inv.id}/pay`).set(auth(buyer.token));
+    expect(pay.status).toBe(200);
+    expect(pay.body.authorizationUrl).toBe('https://checkout.paystack.com/buyer123');
+    expect(pay.body.amountMinor).toBe(5000000);
+    expect(pay.body.feeBps).toBe(125);
+    expect(pay.body.reference).toMatch(/^roip_/);
+    expect(lastInit).toMatchObject({
+      email: 'wallet-buyer@example.com',
+      amount: 5000000,
+      currency: 'NGN',
+      subaccount: 'ACCT_buyer123',
+      bearer: 'subaccount',
+      transaction_charge: 62500,
+      callback_url: `http://localhost:4200/receipts/${inv.id}`,
+    });
+    expect(lastInit.metadata).toMatchObject({ purpose: 'invoice-payment', invoiceId: inv.id, userId: seller.user.id, businessId: inv.businessId });
+
+    // Verify when Paystack returns to the wallet detail page → receipt becomes PAID and converts to a RECEIPT.
+    const reference = pay.body.reference;
+    expect((await api().get(`/api/v1/buyer/receipts/${inv.id}/payments/verify/${reference}`).set(auth(seller.token))).status).toBe(404);
+    const verify = await api().get(`/api/v1/buyer/receipts/${inv.id}/payments/verify/${reference}`).set(auth(buyer.token));
+    expect(verify.status).toBe(200);
+    expect(verify.body.payment).toMatchObject({ reference, amountMinor: 5000000, creditedMinor: 5000000, status: 'PAID', alreadyProcessed: false, alreadyPaid: false });
+    expect(verify.body.invoice.status).toBe('PAID');
+    expect(verify.body.invoice.documentType).toBe('RECEIPT');
+    expect(verify.body.invoice.receiptNumber).toMatch(/^RCT-\d{4,}$/);
+    expect(verify.body.invoice.canPayOnline).toBe(false);
+
+    // Idempotent verify; no more online payment or payment-claim once paid.
+    const verifyAgain = await api().get(`/api/v1/buyer/receipts/${inv.id}/payments/verify/${reference}`).set(auth(buyer.token));
+    expect(verifyAgain.status).toBe(200);
+    expect(verifyAgain.body.payment.alreadyProcessed).toBe(true);
+    expect(verifyAgain.body.invoice.status).toBe('PAID');
+    const payAgain = await api().post(`/api/v1/buyer/receipts/${inv.id}/pay`).set(auth(buyer.token));
+    expect(payAgain.status).toBe(409);
+    expect(payAgain.body.error.code).toBe('INVOICE_ALREADY_PAID');
+    const claimAgain = await api().post(`/api/v1/buyer/receipts/${inv.id}/claim-payment`).set(auth(buyer.token));
+    expect(claimAgain.status).toBe(409);
+    expect(claimAgain.body.error.code).toBe('INVOICE_ALREADY_PAID');
+
+    const ownerAfter = await api().get(`/api/v1/invoices/${inv.id}`).set(auth(seller.token));
+    expect(ownerAfter.body.invoice.status).toBe('PAID');
+    expect(ownerAfter.body.invoice.payments.length).toBe(1);
+    expect(ownerAfter.body.invoice.payments[0]).toMatchObject({ type: 'payment', method: 'online', providerReference: reference, amountMinor: 5000000 });
+  });
+
   it('validates payout accounts, refuses unsupported currencies/small balances and blocks manual online payments', async () => {
     // No business profile yet → clear validation error.
     const fresh = await registerAndVerify();
@@ -2683,6 +3041,30 @@ describe('Server-side PDF generation', () => {
       expect(box.width).toBeGreaterThan(223);
       expect(box.width).toBeLessThan(231);
       expect(box.height).toBeGreaterThan(200);
+
+      // 5) Premium Business design (Heritage Booklet) → A4 PDF via the same headless renderer
+      const premium = await registerAndVerify();
+      await api().post('/api/v1/payments/dev-set-plan').set(auth(premium.token)).send({ plan: 'business' });
+      const premiumBiz = await api()
+        .put('/api/v1/business')
+        .set(auth(premium.token))
+        .send(businessPayload({ templateConfig: { ...businessPayload().templateConfig, layoutStyle: 'heritage-booklet' } }));
+      expect(premiumBiz.status).toBe(200);
+      const premiumInv = await createInvoice(premium.token, {
+        items: [{ description: 'Smart TV 43 inch', quantity: 1, unitPriceMinor: 32000000 }],
+        discountMinor: 0,
+        vatRate: 7.5,
+      });
+      expect(premiumInv.status).toBe(201);
+      expect(premiumInv.body.invoice.businessSnapshot.templateConfig.layoutStyle).toBe('heritage-booklet');
+      const premiumPdf = await postPdf(`/api/v1/public/invoices/${premiumInv.body.invoice.publicSlug}/pdf`, null);
+      expect(premiumPdf.status).toBe(200);
+      expect(premiumPdf.headers['content-type']).toContain('application/pdf');
+      expect(premiumPdf.headers['x-pdf-cached']).toBe('false');
+      const premiumBox = mediaBox(premiumPdf.body);
+      expect(premiumBox).toBeTruthy();
+      expect(premiumBox.width).toBeGreaterThan(590);
+      expect(premiumBox.width).toBeLessThan(600);
     } finally {
       if (prevBase === undefined) delete process.env.PDF_BASE_URL;
       else process.env.PDF_BASE_URL = prevBase;

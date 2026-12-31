@@ -12,6 +12,8 @@ import dates from '../utils/dates.js';
 import og from '../utils/ogMeta.js';
 import sms from '../utils/sms.js';
 import entitlements from '../services/entitlements.js';
+import templates from '../utils/templates.js';
+import invoiceService from '../services/invoice.service.js';
 import constants from '../utils/constants.js';
 import notifications from '../services/notification.service.js';
 import acquisition from '../utils/acquisition.js';
@@ -426,7 +428,14 @@ describe('Plan entitlements, tiers & trial', () => {
     expect(ent.effectivePlan).toBe('pro');
     expect(ent.isPro).toBe(true);
     expect(ent.limits.monthlyInvoices).toBeNull();
-    expect(ent.features).toMatchObject({ customBranding: true, smsSharing: true, automatedReminders: true, hideFooter: true });
+    expect(ent.features).toMatchObject({
+      customBranding: true,
+      smsSharing: true,
+      automatedReminders: true,
+      hideFooter: true,
+      premiumTemplates: true,
+      businessTemplates: false,
+    });
     expect(ent.trial.daysLeft).toBe(13);
     expect(ent.trial.endsToday).toBe(false);
     expect(ent.trial.expired).toBe(false);
@@ -491,19 +500,59 @@ describe('Plan entitlements, tiers & trial', () => {
     expect(starter.effectivePlan).toBe('starter');
     expect(starter.isPro).toBe(false);
     expect(starter.limits.monthlyInvoices).toBe(50);
-    expect(starter.features).toMatchObject({ smsSharing: true, automatedReminders: true, customBranding: true, hideFooter: false, csvExport: false });
+    expect(starter.features).toMatchObject({
+      smsSharing: true,
+      automatedReminders: true,
+      customBranding: true,
+      hideFooter: false,
+      csvExport: false,
+      premiumTemplates: false,
+      businessTemplates: false,
+    });
     expect(starter.limits.reminderSmsPerMonth).toBe(30);
     expect(entitlements.publicTier('starter').features.some((f) => /custom logo, stamp or signature/i.test(f))).toBe(true);
 
     const pro = entitlements.resolveEntitlements({ plan: 'pro', planRenewsAt: future }, now);
     expect(pro.isPro).toBe(true);
     expect(pro.limits.monthlyInvoices).toBeNull();
-    expect(pro.features).toMatchObject({ customBranding: true, hideFooter: true, csvExport: false, onlineFeeBps: 100 });
+    expect(pro.features).toMatchObject({
+      customBranding: true,
+      hideFooter: true,
+      csvExport: false,
+      onlineFeeBps: 100,
+      premiumTemplates: true,
+      businessTemplates: false,
+    });
     expect(pro.limits.reminderSmsPerMonth).toBe(100);
 
     const business = entitlements.resolveEntitlements({ plan: 'business', planRenewsAt: future }, now);
-    expect(business.features).toMatchObject({ customBranding: true, hideFooter: true, csvExport: true, onlineFeeBps: 75 });
+    expect(business.features).toMatchObject({
+      customBranding: true,
+      hideFooter: true,
+      csvExport: true,
+      onlineFeeBps: 75,
+      premiumTemplates: true,
+      businessTemplates: true,
+    });
     expect(business.limits.reminderSmsPerMonth).toBe(300);
+    expect(entitlements.publicTier('free').templates).toEqual(['classic-booklet', 'modern-corporate', 'thermal-pos']);
+    expect(entitlements.publicTier('starter').templates).toHaveLength(3);
+    expect(entitlements.publicTier('pro').templates).toEqual([
+      'classic-booklet',
+      'modern-corporate',
+      'thermal-pos',
+      'metro-minimal',
+      'emerald-bold',
+      'executive-letterhead',
+      'global-invoice',
+      'studio-serif',
+    ]);
+    expect(entitlements.publicTier('pro').templates).toHaveLength(8);
+    expect(entitlements.publicTier('business').templates).toContain('heritage-booklet');
+    expect(entitlements.publicTier('business').templates).toContain('noir-prestige');
+    expect(entitlements.publicTier('business').templates).toHaveLength(10);
+    expect(entitlements.planDef('pro').features.some((f) => /8 receipt designs/i.test(f))).toBe(true);
+    expect(entitlements.planDef('business').features.some((f) => /10 receipt designs/i.test(f))).toBe(true);
 
     // An expired paid plan resolves to Free even before the daily job persists the downgrade.
     const lapsed = entitlements.resolveEntitlements({ plan: 'pro', planRenewsAt: new Date(now.getTime() - 1000) }, now);
@@ -515,6 +564,95 @@ describe('Plan entitlements, tiers & trial', () => {
     const now = new Date('2026-12-30T12:00:00Z');
     const trial = entitlements.resolveEntitlements({ plan: 'free', trialEndsAt: new Date(now.getTime() + 5 * DAY) }, now);
     expect(trial.limits.reminderSmsPerMonth).toBe(20);
+  });
+
+  it('exposes a 10-design template catalogue (3 base, 5 Pro, 2 Business) and gates designs by plan', () => {
+    expect(templates.TEMPLATE_IDS).toEqual([
+      'classic-booklet',
+      'modern-corporate',
+      'thermal-pos',
+      'metro-minimal',
+      'emerald-bold',
+      'executive-letterhead',
+      'global-invoice',
+      'studio-serif',
+      'heritage-booklet',
+      'noir-prestige',
+    ]);
+    expect(templates.TEMPLATE_CATALOGUE.filter((t) => t.requiredPlan === 'free')).toHaveLength(3);
+    expect(templates.TEMPLATE_CATALOGUE.filter((t) => t.requiredPlan === 'pro')).toHaveLength(5);
+    expect(templates.TEMPLATE_CATALOGUE.filter((t) => t.requiredPlan === 'business')).toHaveLength(2);
+    expect(templates.templateById('heritage-booklet')).toMatchObject({ requiredPlan: 'business', badge: 'BUSINESS', printFamily: 'a4' });
+    expect(templates.templateById('noir-prestige')).toMatchObject({ requiredPlan: 'business', badge: 'BUSINESS', printFamily: 'a4' });
+    expect(templates.templateById('global-invoice')).toMatchObject({ requiredPlan: 'pro', badge: 'PRO', printFamily: 'a4' });
+    expect(templates.printFamilyOf('thermal-pos')).toBe('thermal');
+    expect(templates.isThermalTemplate('thermal-pos')).toBe(true);
+    expect(templates.isThermalTemplate('emerald-bold')).toBe(false);
+    expect(templates.isThermalTemplate('not-a-layout')).toBe(false);
+
+    // Base designs are available everywhere.
+    for (const plan of ['free', 'starter', 'pro', 'business']) {
+      expect(templates.canUseTemplate('classic-booklet', plan)).toBe(true);
+      expect(templates.canUseTemplate('thermal-pos', plan)).toBe(true);
+    }
+    // Pro designs: Pro, Business and an active trial (effectivePlan 'pro').
+    const proOnlyIds = ['metro-minimal', 'emerald-bold', 'executive-letterhead', 'global-invoice', 'studio-serif'];
+    for (const plan of ['pro', 'business']) {
+      for (const id of proOnlyIds) expect(templates.canUseTemplate(id, plan)).toBe(true);
+    }
+    for (const plan of ['free', 'starter']) {
+      for (const id of proOnlyIds) expect(templates.canUseTemplate(id, plan)).toBe(false);
+      expect(templates.canUseTemplate('heritage-booklet', plan)).toBe(false);
+      expect(templates.canUseTemplate('noir-prestige', plan)).toBe(false);
+    }
+    // Heritage Booklet & Noir Prestige are Business-only (Pro and trials cannot use them).
+    for (const id of ['heritage-booklet', 'noir-prestige']) {
+      expect(templates.canUseTemplate(id, 'pro')).toBe(false);
+      expect(templates.canUseTemplate(id, 'business')).toBe(true);
+    }
+    expect(templates.canUseTemplate('made-up-design', 'business')).toBe(false);
+
+    const now = new Date('2026-12-30T12:00:00Z');
+    const trialEnt = entitlements.resolveEntitlements(
+      { plan: 'free', trialUsedAt: true, trialStartedAt: new Date(now.getTime() - DAY), trialEndsAt: new Date(now.getTime() + 10 * DAY) },
+      now
+    );
+    expect(templates.canUseTemplate('metro-minimal', trialEnt.effectivePlan)).toBe(true);
+    expect(templates.canUseTemplate('global-invoice', trialEnt.effectivePlan)).toBe(true);
+    expect(templates.canUseTemplate('studio-serif', trialEnt.effectivePlan)).toBe(true);
+    expect(templates.canUseTemplate('heritage-booklet', trialEnt.effectivePlan)).toBe(false);
+    expect(templates.canUseTemplate('noir-prestige', trialEnt.effectivePlan)).toBe(false);
+
+    // Effective layout for new invoices: saved choice if allowed, otherwise Classic booklet.
+    expect(templates.normalizeTemplateId('heritage-booklet')).toBe('heritage-booklet');
+    expect(templates.normalizeTemplateId('noir-prestige')).toBe('noir-prestige');
+    expect(templates.normalizeTemplateId('bogus')).toBe('classic-booklet');
+    expect(templates.effectiveTemplateId('metro-minimal', 'pro')).toBe('metro-minimal');
+    expect(templates.effectiveTemplateId('metro-minimal', 'free')).toBe('classic-booklet');
+    expect(templates.effectiveTemplateId('global-invoice', 'pro')).toBe('global-invoice');
+    expect(templates.effectiveTemplateId('noir-prestige', 'pro')).toBe('classic-booklet');
+    expect(templates.effectiveTemplateId('heritage-booklet', 'pro')).toBe('classic-booklet');
+    expect(templates.effectiveTemplateId('heritage-booklet', 'business')).toBe('heritage-booklet');
+    expect(templates.effectiveTemplateId('metro-minimal', null)).toBe('metro-minimal');
+
+    // Snapshot fallback (server-side): downgraded accounts get Classic on new invoices only.
+    const business = {
+      businessName: 'Gadget Hub',
+      templateConfig: { layoutStyle: 'heritage-booklet', primaryColor: '#1D4ED8', bankDetails: {} },
+    };
+    expect(invoiceService.businessSnapshotFrom(business, 'free').templateConfig.layoutStyle).toBe('classic-booklet');
+    expect(invoiceService.businessSnapshotFrom(business, 'pro').templateConfig.layoutStyle).toBe('classic-booklet');
+    expect(invoiceService.businessSnapshotFrom(business, 'business').templateConfig.layoutStyle).toBe('heritage-booklet');
+    expect(invoiceService.businessSnapshotFrom(business).templateConfig.layoutStyle).toBe('heritage-booklet');
+
+    // PDF layout resolution + cache key include the new designs.
+    for (const id of ['metro-minimal', 'emerald-bold', 'executive-letterhead', 'global-invoice', 'studio-serif', 'heritage-booklet', 'noir-prestige']) {
+      expect(pdf.layoutOf({ businessSnapshot: { templateConfig: { layoutStyle: id } } })).toBe(id);
+    }
+    expect(pdf.layoutOf({ businessSnapshot: { templateConfig: { layoutStyle: 'unknown-layout' } } })).toBe('classic-booklet');
+    const baseInv = { _id: 'inv1', updatedAt: new Date('2026-12-30T00:00:00Z'), businessSnapshot: { templateConfig: { layoutStyle: 'classic-booklet' } } };
+    const premiumInv = { ...baseInv, businessSnapshot: { templateConfig: { layoutStyle: 'noir-prestige' } } };
+    expect(pdf.pdfCacheKey(premiumInv)).not.toBe(pdf.pdfCacheKey(baseInv));
   });
 
   it('prices monthly and annual plans in whole Naira and minor units', () => {

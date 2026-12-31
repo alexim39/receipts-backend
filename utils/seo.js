@@ -10,6 +10,7 @@
 const fs = require('fs');
 const path = require('path');
 const { clientUrl } = require('./constants');
+const { TEMPLATE_CATALOGUE } = require('./templates');
 const { allPublicTiers, PLAN_DEFS, TRIAL_DEFAULTS } = require('../services/entitlements');
 
 const PUBLIC_PAGES = [
@@ -224,9 +225,10 @@ function pricingLines() {
   const tiers = allPublicTiers();
   const trialDays = TRIAL_DEFAULTS.days;
   const lines = [];
+  const baseDesignCount = TEMPLATE_CATALOGUE.filter((tpl) => tpl.requiredPlan === 'free').length;
   for (const t of tiers) {
     if (t.id === 'free') {
-      lines.push(`- **Free** — ₦0: up to ${t.limit} invoices or receipts per month, all 3 receipt designs, share by WhatsApp, email or link.`);
+      lines.push(`- **Free** — ₦0: up to ${t.limit} invoices or receipts per month, all ${baseDesignCount} base receipt designs, share by WhatsApp, email or link.`);
     } else {
       lines.push(
         `- **${t.name}** — ₦${t.priceNgn.toLocaleString('en-NG')}/month or ₦${t.annualPriceNgn.toLocaleString('en-NG')}/year: ${t.features
@@ -248,6 +250,14 @@ function llmsTxt(distDir, options = {}) {
   const base = siteBase();
   const guides = listGuides(distDir);
   const proFeatures = PLAN_DEFS.pro.features;
+  const designNames = (plan) =>
+    TEMPLATE_CATALOGUE.filter((tpl) => tpl.requiredPlan === plan)
+      .map((tpl) => tpl.name)
+      .join(', ');
+  const designLine =
+    `- Receipt designs: ${TEMPLATE_CATALOGUE.length} layouts — ` +
+    `${designNames('free')} on every plan; ${designNames('pro')} on Pro, Business and during the Pro trial; ` +
+    `${designNames('business')} exclusive to Business`;
   const lines = [
     '# Receipts.online',
     '',
@@ -257,10 +267,10 @@ function llmsTxt(distDir, options = {}) {
     '',
     `- Canonical website: ${base}/`,
     '- Operator: Async Solutions (Nigeria)',
-    '- Audience: Nigerian shops, traders, freelancers, consultants and service providers',
+    '- Audience: Nigerian shops, electronics & gadget sellers, traders, freelancers, consultants and service providers',
     '- Languages: English (en-NG)',
     '- Currencies on invoices: Nigerian Naira (₦) plus USD, GBP, EUR, GHS and KES',
-    '- Receipt designs: 3 layouts — classic booklet, modern corporate, thermal POS',
+    designLine,
     '- Sharing: WhatsApp, email or link on every plan; SMS sharing on Starter, Pro and Business',
     '- Online payments: customers pay invoice balances by card, bank transfer, USSD or QR through Paystack, settling directly to the business bank account',
     '- Invoice features: itemised lines, fixed discount, 7.5% VAT, amount in words, partial payments, automatic conversion from invoice to receipt when fully paid',

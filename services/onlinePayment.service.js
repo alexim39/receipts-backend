@@ -347,7 +347,15 @@ async function startOnlinePayment(slug) {
   if (state.state === 'gone') {
     throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
   }
-  const inv = state.invoice;
+  return startOnlinePaymentForInvoice(state.invoice);
+}
+
+/**
+ * Start a Paystack checkout for an already-authorized invoice (public link or buyer wallet).
+ * `callbackUrl` controls where Paystack returns the payer (Paystack appends ?reference=…&trxref=…).
+ */
+async function startOnlinePaymentForInvoice(inv, options = {}) {
+  if (!inv) throw new AppError(404, 'NOT_FOUND', "We couldn't find this invoice.");
   const ctx = await loadPaymentContext(inv);
   const avail = onlineAvailability(inv, ctx);
   if (!avail.ok) {
@@ -368,14 +376,17 @@ async function startOnlinePayment(slug) {
   const feeMinor = platformFeeMinor(amountMinor, feeBps);
   const reference = `roip_${String(inv._id).slice(-8)}_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
   const email =
-    (inv.customer && inv.customer.email) || `payer-${String(inv.publicSlug || 'invoice').slice(0, 16)}@receipts.online`;
+    options.payerEmail ||
+    (inv.customer && inv.customer.email) ||
+    `payer-${String(inv.publicSlug || 'invoice').slice(0, 16)}@receipts.online`;
+  const callbackUrl = options.callbackUrl || `${clientUrl()}/v/${inv.publicSlug}`;
 
   const payload = {
     email,
     amount: amountMinor,
     currency: SUPPORTED_CURRENCY,
     reference,
-    callback_url: `${clientUrl()}/v/${inv.publicSlug}`,
+    callback_url: callbackUrl,
     metadata: {
       purpose: 'invoice-payment',
       invoiceId: String(inv._id),
@@ -608,15 +619,11 @@ async function settleOnlinePaymentFromData(tx, { expectedInvoiceId } = {}) {
   return { ...result, reference };
 }
 
-/** Public "verify after checkout" call: re-verifies the reference with Paystack, then credits the invoice. */
-async function verifyPublicPayment(slug, reference) {
-  const state = await getPublicState(slug);
-  if (state.state === 'not_found') {
-    throw new AppError(404, 'NOT_FOUND', "We couldn't find this invoice. Please check the link and try again.");
-  }
-  if (state.state === 'gone') {
-    throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
-  }
+/**
+ * Re-verify a Paystack reference for an already-authorized invoice and credit it. Used by both
+ * the public link return flow and the signed-in buyer wallet (My receipts) return flow.
+ */
+async function verifyPaymentForInvoice(invoiceId, reference) {
   const ref = String(reference || '').trim();
   if (!/^[A-Za-z0-9_\-]{6,100}$/.test(ref)) {
     throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', "We couldn't verify this payment. If you were charged, please contact the business.");
@@ -630,8 +637,20 @@ async function verifyPublicPayment(slug, reference) {
     }
     throw mapProviderError(err);
   }
-  const result = await settleOnlinePaymentFromData(tx, { expectedInvoiceId: String(state.invoice._id) });
+  const result = await settleOnlinePaymentFromData(tx, { expectedInvoiceId: String(invoiceId) });
   return { ...result, reference: String(tx.reference || ref) };
+}
+
+/** Public "verify after checkout" call: re-verifies the reference with Paystack, then credits the invoice. */
+async function verifyPublicPayment(slug, reference) {
+  const state = await getPublicState(slug);
+  if (state.state === 'not_found') {
+    throw new AppError(404, 'NOT_FOUND', "We couldn't find this invoice. Please check the link and try again.");
+  }
+  if (state.state === 'gone') {
+    throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
+  }
+  return verifyPaymentForInvoice(state.invoice._id, reference);
 }
 
 /**
@@ -693,8 +712,10 @@ module.exports = {
   onlineAvailability,
   canPayInvoiceOnline,
   startOnlinePayment,
+  startOnlinePaymentForInvoice,
   applyOnlineCredit,
   settleOnlinePaymentFromData,
+  verifyPaymentForInvoice,
   verifyPublicPayment,
   reverseOnlinePaymentByReference,
 };

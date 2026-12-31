@@ -12,10 +12,11 @@ const { ensureQuota, getQuota, startTrialIfEligible } = require('./plan.service'
 const { toWaMeLink, smsHref } = require('../utils/phone');
 const { whatsappMessage, reminderMessage, publicLink } = require('./share.service');
 const { buildSignatureSnapshot, buildCustomerSignatureRef, publicCustomerSignature } = require('../utils/signature');
+const { normalizeTemplateId, effectiveTemplateId } = require('../utils/templates');
+const { resolveEntitlements } = require('./entitlements');
 const notifications = require('./notification.service');
 
 const SETTING_KEYS = ['fullName'];
-const LAYOUT_STYLES = ['classic-booklet', 'modern-corporate', 'thermal-pos'];
 
 function escapeRegex(value) {
   return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -28,7 +29,13 @@ function assertObjectId(id) {
   return id;
 }
 
-function businessSnapshotFrom(business) {
+/**
+ * Freeze the business profile onto an invoice. `effectivePlan` gates premium designs: a saved
+ * template that is no longer included in the owner's plan falls back to Classic booklet for new
+ * invoices (existing finalized snapshots never change). Omit `effectivePlan` to keep any valid
+ * saved design (backfill/legacy helpers).
+ */
+function businessSnapshotFrom(business, effectivePlan = null) {
   const t = business.templateConfig || {};
   const bank = t.bankDetails || {};
   return {
@@ -42,7 +49,7 @@ function businessSnapshotFrom(business) {
     logoUrl: business.logoUrl || null,
     stampOrSignatureUrl: business.stampOrSignatureUrl || null,
     templateConfig: {
-      layoutStyle: LAYOUT_STYLES.includes(t.layoutStyle) ? t.layoutStyle : 'classic-booklet',
+      layoutStyle: effectiveTemplateId(t.layoutStyle, effectivePlan),
       primaryColor: t.primaryColor || '#008751',
       headerAlignment: t.headerAlignment === 'left' ? 'left' : 'center',
       showBorderGrid: t.showBorderGrid !== false,
@@ -247,8 +254,10 @@ async function finalizeInvoice(user, body) {
   const summary = summarizePayments(totals.grandTotalMinor, payments);
 
   // Digital signature: auto-generated from the owner's filled-in details and frozen on the snapshot.
+  // Template gating: downgraded/expired accounts fall back to Classic booklet for new invoices.
   const finalizedAt = new Date();
-  const snapshot = businessSnapshotFrom(business);
+  const ent = resolveEntitlements(user);
+  const snapshot = businessSnapshotFrom(business, ent.effectivePlan);
   snapshot.capturedAt = finalizedAt;
   snapshot.signature = buildSignatureSnapshot(user, business, {
     invoiceNumber,
@@ -654,7 +663,7 @@ function publicInvoicePayload(inv, options = {}) {
       signature: snap.signature || null,
       showFooter: options.showFooter !== false,
       templateConfig: {
-        layoutStyle: t.layoutStyle || 'classic-booklet',
+        layoutStyle: normalizeTemplateId(t.layoutStyle),
         primaryColor: t.primaryColor || '#008751',
         headerAlignment: t.headerAlignment === 'left' ? 'left' : 'center',
         showBorderGrid: t.showBorderGrid !== false,
@@ -763,6 +772,29 @@ async function searchSuggestions(user, rawQuery) {
     .map((s) => s.value);
 }
 
+/**
+ * Mark an already-authorized invoice as "customer says they've paid". Shared by the public
+ * link flow and the signed-in buyer wallet flow (where the public link may be revoked).
+ */
+async function claimInvoicePayment(inv) {
+  if (inv.status === 'PAID') {
+    throw new AppError(409, 'INVOICE_ALREADY_PAID', 'This has already been marked as paid. Thank you!');
+  }
+  let newlyClaimed = false;
+  if (!inv.paymentClaimedAt) {
+    const result = await Invoice.updateOne(
+      { _id: inv._id, paymentClaimedAt: null },
+      { $set: { paymentClaimedAt: new Date() } }
+    );
+    newlyClaimed = !!(result && result.modifiedCount);
+  }
+  if (newlyClaimed) {
+    // Best-effort email to the owner ("Customer says they've paid") — never blocks the customer.
+    notifications.notifyPaymentClaimed(inv).catch(() => {});
+  }
+  return { claimed: true };
+}
+
 async function claimPayment(slug) {
   const state = await getPublicState(slug);
   if (state.state === 'not_found') {
@@ -771,22 +803,7 @@ async function claimPayment(slug) {
   if (state.state === 'gone') {
     throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
   }
-  if (state.invoice.status === 'PAID') {
-    throw new AppError(409, 'INVOICE_ALREADY_PAID', 'This has already been marked as paid. Thank you!');
-  }
-  let newlyClaimed = false;
-  if (!state.invoice.paymentClaimedAt) {
-    const result = await Invoice.updateOne(
-      { _id: state.invoice._id, paymentClaimedAt: null },
-      { $set: { paymentClaimedAt: new Date() } }
-    );
-    newlyClaimed = !!(result && result.modifiedCount);
-  }
-  if (newlyClaimed) {
-    // Best-effort email to the owner ("Customer says they've paid") — never blocks the customer.
-    notifications.notifyPaymentClaimed(state.invoice).catch(() => {});
-  }
-  return { claimed: true };
+  return claimInvoicePayment(state.invoice);
 }
 
 module.exports = {
@@ -812,6 +829,7 @@ module.exports = {
   getPublicState,
   publicInvoicePayload,
   signCustomerInvoice,
+  claimInvoicePayment,
   claimPayment,
   searchSuggestions,
   whatsappMessage,

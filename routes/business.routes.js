@@ -9,7 +9,8 @@ const { AppError } = require('../utils/AppError');
 const { normalizePhone } = require('../utils/phone');
 const { businessJson, buildSignatureSnapshot } = require('../utils/signature');
 const { uploadBusinessImage, cleanupReplacedMedia } = require('../utils/storage');
-const { canUse } = require('../services/entitlements');
+const { canUse, resolveEntitlements } = require('../services/entitlements');
+const { canUseTemplate, templateById, requiredPlanLabel } = require('../utils/templates');
 const onlinePayments = require('../services/onlinePayment.service');
 const {
   CURRENCY_CODES,
@@ -188,6 +189,27 @@ router.put(
   asyncHandler(async (req, res) => {
     const body = req.body;
     let business = await BusinessProfile.findOne({ userId: req.user._id });
+
+    // Premium-template gating: selecting a Pro/Business design requires the matching effective plan
+    // (Pro, Business, or an active Pro trial for Pro designs). A downgraded account may keep an
+    // already-saved design (so re-upgrading restores it instantly and other profile edits still save),
+    // but cannot newly switch to a locked design; new invoices fall back to Classic server-side.
+    const incomingLayout = body.templateConfig && body.templateConfig.layoutStyle;
+    const savedLayout = business && business.templateConfig ? business.templateConfig.layoutStyle : null;
+    if (incomingLayout && incomingLayout !== savedLayout) {
+      const ent = resolveEntitlements(req.user);
+      if (!canUseTemplate(incomingLayout, ent.effectivePlan)) {
+        const template = templateById(incomingLayout);
+        const requiredPlan = (template && template.requiredPlan) || 'pro';
+        const planLabel = requiredPlanLabel(requiredPlan);
+        throw new AppError(
+          403,
+          'PRO_FEATURE',
+          `${template ? template.name : 'This design'} is a ${planLabel} design. Upgrade to ${planLabel} to use it on your receipts.`,
+          { meta: { feature: 'template', template: incomingLayout, requiredPlan } }
+        );
+      }
+    }
 
     // Custom-branding gating: adding/changing a custom logo or stamp/signature on Free is rejected
     // (Starter and above, or an active Pro trial, are allowed). Existing uploads are preserved

@@ -1,3 +1,5 @@
+const { TEMPLATE_IDS } = require('./templates');
+
 const CURRENCY_CODES = ['NGN', 'USD', 'GBP', 'EUR', 'GHS', 'KES'];
 
 const CURRENCY_SYMBOLS = {
@@ -44,7 +46,8 @@ const PRO_FEATURES = [
   'Priority WhatsApp support',
 ];
 
-const LAYOUT_STYLES = ['classic-booklet', 'modern-corporate', 'thermal-pos'];
+// All valid layout ids from the template catalogue (kept as a named export for schemas/routes).
+const LAYOUT_STYLES = [...TEMPLATE_IDS];
 const HEADER_ALIGNMENTS = ['left', 'center'];
 // 'online' is reserved for provider-verified payments (Paystack) and is never accepted from owner input.
 const PAYMENT_METHODS = ['cash', 'transfer', 'pos', 'online', 'other'];

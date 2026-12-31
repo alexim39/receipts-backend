@@ -17,6 +17,7 @@ const {
   proPriceNgn,
   proPriceMinor,
 } = require('../utils/constants');
+const { TEMPLATE_CATALOGUE, canUseTemplate } = require('../utils/templates');
 
 const STARTER_PRICE_NGN = 1000;
 const STARTER_ANNUAL_NGN = 10000;
@@ -26,7 +27,7 @@ const PRO_ANNUAL_MULTIPLIER = 10; // 2 months free on annual
 
 const FREE_FEATURES = [
   `Up to ${FREE_MONTHLY_LIMIT} invoices or receipts each month`,
-  'All 3 receipt designs',
+  'All 3 base receipt designs',
   'Share by WhatsApp, email or link',
   'Public customer view with PDF download',
 ];
@@ -43,6 +44,7 @@ const STARTER_FEATURES = [
 const PRO_FEATURES = [
   'All free tier features',
   'Unlimited invoices & receipts',
+  '8 receipt designs incl. Metro Minimal, Emerald Bold, Executive Letterhead, Global Invoice & Studio Serif',
   'Share by SMS too',
   'Your custom logo, stamp or signature image',
   'Payment reminders',
@@ -54,6 +56,7 @@ const PRO_FEATURES = [
 
 const BUSINESS_FEATURES = [
   'All Pro features',
+  'All 10 receipt designs incl. exclusive Heritage Booklet & Noir Prestige',
   'CSV export of invoices & payments',
   'Higher reminder SMS allowance (300 a month)',
   'Lowest online payment fee (0.75%)',
@@ -76,6 +79,8 @@ const PLAN_DEFS = {
       hideFooter: false,
       csvExport: false,
       prioritySupport: false,
+      premiumTemplates: false,
+      businessTemplates: false,
       onlinePayments: true,
       onlineFeeBps: 150,
       reminderSmsPerMonth: 0,
@@ -96,6 +101,8 @@ const PLAN_DEFS = {
       hideFooter: false,
       csvExport: false,
       prioritySupport: false,
+      premiumTemplates: false,
+      businessTemplates: false,
       onlinePayments: true,
       onlineFeeBps: 125,
       reminderSmsPerMonth: 30,
@@ -116,6 +123,8 @@ const PLAN_DEFS = {
       hideFooter: true,
       csvExport: false,
       prioritySupport: true,
+      premiumTemplates: true,
+      businessTemplates: false,
       onlinePayments: true,
       onlineFeeBps: 100,
       reminderSmsPerMonth: 100,
@@ -136,6 +145,8 @@ const PLAN_DEFS = {
       hideFooter: true,
       csvExport: true,
       prioritySupport: true,
+      premiumTemplates: true,
+      businessTemplates: true,
       onlinePayments: true,
       onlineFeeBps: 75,
       reminderSmsPerMonth: 300,
@@ -277,6 +288,7 @@ function publicTier(tierId) {
     period: 'month',
     limit: def.monthlyInvoiceLimit,
     features: def.features,
+    templates: TEMPLATE_CATALOGUE.filter((t) => canUseTemplate(t.id, def.id)).map((t) => t.id),
     onlineFeeBps: def.entitlements.onlineFeeBps,
     reminderSmsPerMonth: def.entitlements.reminderSmsPerMonth,
   };

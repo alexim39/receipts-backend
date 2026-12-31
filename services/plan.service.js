@@ -14,6 +14,7 @@ const {
 } = require('../utils/constants');
 const { monthRangeWAT, todayWAT, addDays } = require('../utils/dates');
 const { AppError } = require('../utils/AppError');
+const { publicTemplateCatalogue } = require('../utils/templates');
 const entitlements = require('./entitlements');
 
 /** Count finalized (non-draft) invoices created in the current WAT month. */
@@ -194,6 +195,7 @@ function pricingPayload(paymentsConfigured) {
       features: entitlements.PLAN_DEFS.pro.features,
     },
     tiers: entitlements.allPublicTiers(),
+    templates: publicTemplateCatalogue(),
     trial: {
       enabled: String(process.env.TRIAL_DISABLED || '').toLowerCase() !== 'true',
       days: TRIAL_DAYS,

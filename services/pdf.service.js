@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const { AppError } = require('../utils/AppError');
 const { isProd, clientUrl } = require('../utils/constants');
+const { normalizeTemplateId, isThermalTemplate } = require('../utils/templates');
 const { publicInvoicePayload } = require('./invoice.service');
 const { buildCustomerSignatureRef } = require('../utils/signature');
 
@@ -220,8 +221,7 @@ function cacheDir() {
 
 function layoutOf(invoice) {
   const t = invoice && invoice.businessSnapshot && invoice.businessSnapshot.templateConfig;
-  const layout = t && t.layoutStyle;
-  return ['classic-booklet', 'modern-corporate', 'thermal-pos'].includes(layout) ? layout : 'classic-booklet';
+  return normalizeTemplateId(t && t.layoutStyle);
 }
 
 /**
@@ -456,7 +456,7 @@ async function renderWithWorker(payload, layoutStyle) {
   const slot = await acquireSlot();
   try {
     const page = await getWorkerPage(browser, slot);
-    const thermal = layoutStyle === 'thermal-pos';
+    const thermal = isThermalTemplate(layoutStyle);
     const tRender = Date.now();
     await page.evaluate(() => {
       window.__INVOICE_PRINT_READY__ = false;
@@ -585,6 +585,7 @@ module.exports = {
   pdfFileName,
   pdfCacheKey,
   pdfBaseUrl,
+  layoutOf,
   generateInvoicePdf,
   closeBrowser,
   warmUpPdf,

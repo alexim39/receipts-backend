@@ -12,8 +12,9 @@
 const mongoose = require('mongoose');
 const Invoice = require('../models/Invoice');
 const { AppError } = require('../utils/AppError');
-const { currencySymbol } = require('../utils/constants');
-const { publicInvoicePayload } = require('./invoice.service');
+const { currencySymbol, clientUrl } = require('../utils/constants');
+const { publicInvoicePayload, claimInvoicePayment } = require('./invoice.service');
+const onlinePayments = require('./onlinePayment.service');
 
 function escapeRegex(value) {
   return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -177,7 +178,10 @@ async function findBuyerInvoice(user, id) {
 
 async function getBuyerReceipt(user, id) {
   const inv = await findBuyerInvoice(user, id);
-  const base = publicInvoicePayload(inv, { showFooter: false });
+  // Same live "Pay online" capability as the public link — the seller's payout setup, plan fee and
+  // invoice balance decide it; the buyer's access to this receipt is already verified above.
+  const canPayOnline = await onlinePayments.canPayInvoiceOnline(inv);
+  const base = publicInvoicePayload(inv, { showFooter: false, canPayOnline });
   const auto = autoMatchSource(inv, user);
   const savedManually = isSavedBy(inv, user);
   return {
@@ -200,6 +204,45 @@ async function buyerReceiptPdf(user, id) {
   // Lazy require to avoid loading the PDF/browser module unless a PDF is actually requested.
   const pdfService = require('./pdf.service');
   return pdfService.generateInvoicePdf(inv, { kind: 'public' });
+}
+
+/* ------------------------------------------------------------------ */
+/* Buyer-wallet payment actions (same Paystack flow as /v/:slug)       */
+/* ------------------------------------------------------------------ */
+
+/** Start a Paystack checkout for a receipt in My receipts; Paystack returns to /receipts/:id. */
+async function startBuyerReceiptPayment(user, id) {
+  const inv = await findBuyerInvoice(user, id);
+  if (inv.status === 'PAID' || (inv.balanceDueMinor || 0) <= 0) {
+    throw new AppError(409, 'INVOICE_ALREADY_PAID', 'This invoice has already been paid. Thank you!');
+  }
+  return onlinePayments.startOnlinePaymentForInvoice(inv, {
+    callbackUrl: `${clientUrl()}/receipts/${inv._id}`,
+    payerEmail: user.email || '',
+  });
+}
+
+/** Verify the Paystack reference after checkout and return the refreshed buyer receipt + payment result. */
+async function verifyBuyerReceiptPayment(user, id, reference) {
+  const inv = await findBuyerInvoice(user, id);
+  const result = await onlinePayments.verifyPaymentForInvoice(inv._id, reference);
+  const detail = await getBuyerReceipt(user, id);
+  const payment = {
+    reference: result.reference,
+    amountMinor: result.creditMinor,
+    creditedMinor: result.creditMinor,
+    status: result.invoice.status,
+    alreadyProcessed: result.replayed,
+    alreadyPaid: result.alreadyPaid,
+    ...(result.extraMinor ? { extraMinor: result.extraMinor } : {}),
+  };
+  return { ...detail, payment };
+}
+
+/** "I've sent payment" for a receipt in My receipts (works even if the seller stopped the public link). */
+async function claimBuyerReceiptPayment(user, id) {
+  const inv = await findBuyerInvoice(user, id);
+  return claimInvoicePayment(inv);
 }
 
 /** Status for the public link page: is this receipt already in the signed-in viewer's wallet? */
@@ -275,6 +318,9 @@ module.exports = {
   listBuyerReceipts,
   getBuyerReceipt,
   buyerReceiptPdf,
+  startBuyerReceiptPayment,
+  verifyBuyerReceiptPayment,
+  claimBuyerReceiptPayment,
   buyerLookup,
   saveBuyerReceipt,
   unsaveBuyerReceipt,
