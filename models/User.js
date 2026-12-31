@@ -62,6 +62,11 @@ const userSchema = new mongoose.Schema(
     reminderSmsUsed: { type: Number, default: 0 },
     /** Where this account came from (receipt-link referral, campaign ?ref=, UTM, external referrer). */
     acquisition: { type: acquisitionSchema, default: undefined },
+    /** Short-lived per-user mutex so invoice finalize (quota check + create) is serialized per account. */
+    finalizeLockAt: { type: Date, default: null },
+    finalizeLockId: { type: String, default: '' },
+    /** Soft-delete marker: set when the owner deletes their account (row anonymized + retained for audit/records). */
+    deletedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

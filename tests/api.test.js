@@ -2559,7 +2559,7 @@ describe('Online invoice payments (Paystack split)', () => {
   it('connects a payout account, starts checkout with the plan fee, and credits the invoice from verify (idempotent)', async () => {
     const u = await registerAndVerify();
     await setupBusiness(u.token);
-    // Starter plan → 1.25% online payment fee.
+    // Starter plan → 1% online payment fee.
     const planRes = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'starter', trialUsed: true });
     expect(planRes.status).toBe(200);
 
@@ -2624,14 +2624,14 @@ describe('Online invoice payments (Paystack split)', () => {
       accountName: 'ADEOLA FASHION LIMITED',
     });
     expect(connect.body.configured).toBe(true);
-    expect(connect.body.feeBps).toBe(125);
+    expect(connect.body.feeBps).toBe(100);
     const subCall = calls.find((c) => c.method === 'POST' && c.path === '/subaccount');
     expect(subCall.auth).toBe(`Bearer ${process.env.PAYSTACK_SECRET_KEY}`);
     expect(subCall.body).toMatchObject({
       business_name: 'Chinedu & Sons Building Materials',
       bank_code: '057',
       account_number: '0123456789',
-      percentage_charge: 1.25,
+      percentage_charge: 1,
     });
 
     // Owner summary + business toggle are exposed.
@@ -2651,12 +2651,12 @@ describe('Online invoice payments (Paystack split)', () => {
     expect(pub.status).toBe(200);
     expect(pub.body.invoice.canPayOnline).toBe(true);
 
-    // 3) Start checkout: amount = balance, fee = 1.25% flat to platform, merchant bears Paystack fee.
+    // 3) Start checkout: amount = balance, fee = 1% flat to platform, merchant bears Paystack fee.
     const pay = await api().post(`/api/v1/public/invoices/${slug}/pay`);
     expect(pay.status).toBe(200);
     expect(pay.body.authorizationUrl).toBe('https://checkout.paystack.com/test123');
     expect(pay.body.amountMinor).toBe(5000000);
-    expect(pay.body.feeBps).toBe(125);
+    expect(pay.body.feeBps).toBe(100);
     expect(pay.body.reference).toMatch(/^roip_/);
     expect(lastInit).toMatchObject({
       email: 'adeola@example.com',
@@ -2664,7 +2664,7 @@ describe('Online invoice payments (Paystack split)', () => {
       currency: 'NGN',
       subaccount: 'ACCT_test123',
       bearer: 'subaccount',
-      transaction_charge: 62500, // 1.25% of ₦50,000
+      transaction_charge: 50000, // 1% of ₦50,000
       callback_url: `http://localhost:4200/v/${slug}`,
     });
     expect(lastInit.metadata).toMatchObject({ purpose: 'invoice-payment', invoiceId: inv.id, userId: u.user.id, businessId: inv.businessId });
@@ -2884,7 +2884,7 @@ describe('Online invoice payments (Paystack split)', () => {
     expect(pay.status).toBe(200);
     expect(pay.body.authorizationUrl).toBe('https://checkout.paystack.com/buyer123');
     expect(pay.body.amountMinor).toBe(5000000);
-    expect(pay.body.feeBps).toBe(125);
+    expect(pay.body.feeBps).toBe(100);
     expect(pay.body.reference).toMatch(/^roip_/);
     expect(lastInit).toMatchObject({
       email: 'wallet-buyer@example.com',
@@ -2892,7 +2892,7 @@ describe('Online invoice payments (Paystack split)', () => {
       currency: 'NGN',
       subaccount: 'ACCT_buyer123',
       bearer: 'subaccount',
-      transaction_charge: 62500,
+      transaction_charge: 50000,
       callback_url: `http://localhost:4200/receipts/${inv.id}`,
     });
     expect(lastInit.metadata).toMatchObject({ purpose: 'invoice-payment', invoiceId: inv.id, userId: seller.user.id, businessId: inv.businessId });
@@ -2996,7 +2996,7 @@ describe('Online invoice payments (Paystack split)', () => {
     const inv = invRes.body.invoice;
     const meta = { purpose: 'invoice-payment', invoiceId: inv.id, userId: u.user.id, businessId: inv.businessId };
 
-    // Partial ₦8,000 (1% fee = ₦80) then the ₦12,000 balance (1% fee = ₦120) → PAID.
+    // Partial ₦8,000 (0.75% Pro fee = ₦60) then the ₦12,000 balance (0.75% fee = ₦90) → PAID.
     expect((await sendWebhook({ event: 'charge.success', data: { id: 8101, status: 'success', reference: 'roip_recon_1', amount: 800000, currency: 'NGN', metadata: meta } })).status).toBe(200);
     expect((await sendWebhook({ event: 'charge.success', data: { id: 8102, status: 'success', reference: 'roip_recon_2', amount: 1200000, currency: 'NGN', metadata: meta } })).status).toBe(200);
     // Extra ₦5,000 after the invoice was already paid → credited nowhere, flagged as overpayment.
@@ -3032,17 +3032,17 @@ describe('Online invoice payments (Paystack split)', () => {
       method: 'online',
       type: 'payment',
       amountMinor: 800000,
-      platformFeeMinor: 8000,
+      platformFeeMinor: 6000,
       invoiceNumber: 'INV-0001',
       customerName: 'Recon Customer',
       ownerName: 'Chinedu Okafor',
     });
     const p2 = payments.body.items.find((p) => p.providerReference === 'roip_recon_2');
-    expect(p2.platformFeeMinor).toBe(12000);
+    expect(p2.platformFeeMinor).toBe(9000);
     // Reconciliation summary covers all online payments (including earlier tests).
     expect(payments.body.summary.paymentsCount).toBeGreaterThanOrEqual(2);
     expect(payments.body.summary.grossMinor).toBeGreaterThanOrEqual(2000000);
-    expect(payments.body.summary.estimatedFeesMinor).toBeGreaterThanOrEqual(20000);
+    expect(payments.body.summary.estimatedFeesMinor).toBeGreaterThanOrEqual(15000);
     expect(payments.body.summary.openFlags).toBeGreaterThanOrEqual(3);
 
     // Flags needing review.

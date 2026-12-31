@@ -2,7 +2,8 @@ const express = require('express');
 const { z } = require('zod');
 const { validate } = require('../middleware/validate');
 const { requireInvoiceQuota } = require('../middleware/planLimit');
-const { emailLimiter, pdfLimiter } = require('../middleware/rateLimit');
+const { emailLimiter, pdfLimiter, invoiceLimiter, moneyLimiter } = require('../middleware/rateLimit');
+const { idempotency } = require('../middleware/idempotency');
 const pdfService = require('../services/pdf.service');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
@@ -29,6 +30,7 @@ const {
   revokeLink,
   regenerateLink,
   searchSuggestions,
+  buildNextSteps,
 } = require('../services/invoice.service');
 
 const router = express.Router();
@@ -94,6 +96,7 @@ const draftKeySchema = z.object({ draftKey: z.string().trim().min(1).max(80) });
 const listQuerySchema = z.object({
   page: z.string().optional(),
   limit: z.string().optional(),
+  cursor: z.string().max(400).optional(),
   status: z.enum(['UNPAID', 'PARTIAL', 'PAID']).optional(),
   q: z.string().max(80).optional(),
   sort: z.enum(['newest', 'due']).optional(),
@@ -125,6 +128,8 @@ router.get(
   validate({ query: listQuerySchema }),
   asyncHandler(async (req, res) => {
     const result = await listInvoices(req.user, req.query);
+    // Private, revalidate-every-time: browsers may keep a copy + ETag (304 saves bandwidth) but must check.
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
     res.json(result);
   })
 );
@@ -145,7 +150,14 @@ router.get(
   validate({ query: suggestionsQuerySchema }),
   asyncHandler(async (req, res) => {
     const suggestions = await searchSuggestions(req.user, req.query.q);
-    res.json({ suggestions });
+    const body = { suggestions };
+    if (!suggestions.length) {
+      body.meta = {
+        reason: req.query.q ? 'no_suggestions' : 'empty_query',
+        next_action: req.query.q ? 'clear_search' : 'type_to_search',
+      };
+    }
+    res.json(body);
   })
 );
 
@@ -262,11 +274,13 @@ router.delete(
 /* POST /api/v1/invoices — create or finalize (idempotent) */
 router.post(
   '/',
+  invoiceLimiter,
   validate({ body: invoiceSchema }),
+  idempotency(),
   requireInvoiceQuota,
   asyncHandler(async (req, res) => {
     const { invoice, created } = await finalizeInvoice(req.user, req.body);
-    res.status(created ? 201 : 200).json({ invoice });
+    res.status(created ? 201 : 200).json({ invoice, next_steps: buildNextSteps(invoice) });
   })
 );
 
@@ -310,19 +324,26 @@ router.post(
 /* POST /api/v1/invoices/:id/payments */
 router.post(
   '/:id/payments',
+  moneyLimiter,
   validate({ body: paymentSchema }),
+  idempotency(),
   asyncHandler(async (req, res) => {
     const { invoice, replayed } = await recordPayment(req.user, req.params.id, req.body);
-    res.status(replayed ? 200 : 201).json({ invoice });
+    res.status(replayed ? 200 : 201).json({
+      invoice,
+      next_steps: buildNextSteps(invoice, replayed ? { payment_replayed: true } : {}),
+    });
   })
 );
 
 /* POST /api/v1/invoices/:id/payments/:paymentId/reverse */
 router.post(
   '/:id/payments/:paymentId/reverse',
+  moneyLimiter,
+  idempotency(),
   asyncHandler(async (req, res) => {
     const invoice = await reversePayment(req.user, req.params.id, req.params.paymentId);
-    res.json({ invoice });
+    res.json({ invoice, next_steps: buildNextSteps(invoice) });
   })
 );
 

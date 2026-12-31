@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
 const User = require('../models/User');
@@ -6,7 +7,6 @@ const BusinessProfile = require('../models/BusinessProfile');
 const Invoice = require('../models/Invoice');
 const Counter = require('../models/Counter');
 const RefreshToken = require('../models/RefreshToken');
-const PlanOrder = require('../models/PlanOrder');
 const { validate } = require('../middleware/validate');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
@@ -16,6 +16,7 @@ const { normalizePhone, maskPhone } = require('../utils/phone');
 const { issueOtp, verifyOtp } = require('../utils/otp');
 const { issueSession, revokeAllForUser } = require('../utils/tokens');
 const { isProd, clientUrl } = require('../utils/constants');
+const { logAudit } = require('../utils/audit');
 const { buyerReceiptsForExport } = require('../services/buyer.service');
 
 const router = express.Router();
@@ -261,7 +262,7 @@ router.get(
   })
 );
 
-/* DELETE /api/v1/users/me */
+/* DELETE /api/v1/users/me — soft delete + anonymize (financial records & audit trail are retained) */
 router.delete(
   '/me',
   validate({ body: deleteSchema }),
@@ -272,21 +273,74 @@ router.delete(
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Your password is not correct.');
     }
 
+    const now = new Date();
     const business = await BusinessProfile.findOne({ userId: user._id });
 
+    await logAudit({
+      actor: user,
+      action: 'account.delete',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      businessId: business ? business._id : null,
+      before: { plan: user.plan, phoneVerified: !!user.phoneVerified, hasBusiness: !!business },
+      after: { deletedAt: now, anonymized: true, softDeleted: true },
+      meta: { note: 'Account soft-deleted; financial records retained for counterparties and audit.' },
+    });
+
+    // Hide the account's invoices from public links without deleting financial history.
     await Promise.all([
-      Invoice.deleteMany({ userId: user._id }),
+      Invoice.updateMany(
+        { userId: user._id },
+        { $set: { isDeleted: true, deletedAt: now, shareRevoked: true, accountDeleted: true } }
+      ),
       // Remove the deleted account from other sellers' receipts it had explicitly saved.
       Invoice.updateMany({ savedByUserIds: user._id }, { $pull: { savedByUserIds: user._id } }),
       business ? Counter.deleteMany({ businessId: business._id }) : Promise.resolve(),
-      business ? BusinessProfile.deleteOne({ _id: business._id }) : Promise.resolve(),
       RefreshToken.deleteMany({ userId: user._id }),
-      PlanOrder.deleteMany({ userId: user._id }),
-      User.deleteOne({ _id: user._id }),
     ]);
 
-    // Remove uploaded logo + stamp/signature from Cloudinary (or legacy local uploads).
-    if (business) await removeBusinessImages(business);
+    // Remove uploaded logo + stamp/signature from Cloudinary (or legacy local uploads) and anonymize the profile.
+    if (business) {
+      await removeBusinessImages(business);
+      await BusinessProfile.updateOne(
+        { _id: business._id },
+        {
+          $set: {
+            businessName: 'Deleted account',
+            tagline: '',
+            address: '-',
+            phones: [],
+            email: '',
+            rcNumber: '',
+            logoUrl: null,
+            stampOrSignatureUrl: null,
+            savedItems: [],
+            savedCustomers: [],
+            automatedReminders: false,
+            onlinePaymentsEnabled: false,
+            deletedAt: now,
+          },
+        }
+      );
+    }
+
+    // Anonymize the account row (retained so audit logs / invoices / plan orders keep a valid reference).
+    user.fullName = 'Deleted account';
+    user.phone = `deleted_${String(user._id)}`;
+    user.email = undefined;
+    user.emailVerified = false;
+    user.emailVerifiedAt = null;
+    user.phoneVerified = false;
+    user.passwordHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 12);
+    user.trialEndsAt = null;
+    user.trialStartedAt = null;
+    user.resetTokenHash = undefined;
+    user.resetTokenExpiresAt = undefined;
+    user.otpHash = undefined;
+    user.otpExpiresAt = undefined;
+    user.deletedAt = now;
+    await user.save();
 
     res.json({ deleted: true });
   })

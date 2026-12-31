@@ -1,4 +1,5 @@
 const nodemailer = require('nodemailer');
+const { CircuitOpenError, emailBreaker } = require('./circuitBreaker');
 
 let transporter = null;
 let transporterKey = null;
@@ -46,10 +47,20 @@ function getTransporter() {
  */
 async function sendMail({ to, subject, text, html }) {
   if (smtpConfigured()) {
-    const t = getTransporter();
-    const cfg = smtpConfig();
-    await t.sendMail({ from: cfg.from || cfg.user, to, subject, text, html });
-    return { delivery: 'smtp' };
+    try {
+      return await emailBreaker.exec(async () => {
+        const t = getTransporter();
+        const cfg = smtpConfig();
+        await t.sendMail({ from: cfg.from || cfg.user, to, subject, text, html });
+        return { delivery: 'smtp' };
+      });
+    } catch (err) {
+      if (err instanceof CircuitOpenError) {
+        console.warn('[email] circuit breaker open — skipping SMTP call');
+        throw new Error('Email provider is temporarily unavailable');
+      }
+      throw err;
+    }
   }
   console.log(`[email:console] to=${to} subject=${subject}\n${text}`);
   return { delivery: 'console' };

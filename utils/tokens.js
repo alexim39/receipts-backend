@@ -17,6 +17,7 @@ function accessTtl() {
 }
 
 function refreshDays() {
+  // Configurable: REFRESH_TOKEN_TTL_DAYS=7 for the stricter 7-day refresh policy (default 30).
   const n = Number(process.env.REFRESH_TOKEN_TTL_DAYS);
   return Number.isFinite(n) && n > 0 ? n : 30;
 }
@@ -71,7 +72,7 @@ async function rotateRefresh(rawToken) {
     throw new AppError(401, 'SESSION_EXPIRED', 'Your session has expired. Please log in again.');
   }
   if (row.revokedAt) {
-    // Reuse of a revoked token — assume compromise and kill every session.
+    // Reuse of an already-revoked token — assume compromise and kill every session.
     await RefreshToken.updateMany({ userId: row.userId, revokedAt: null }, { $set: { revokedAt: new Date() } });
     throw new AppError(401, 'SESSION_EXPIRED', 'Your session has expired. Please log in again.');
   }
@@ -79,7 +80,18 @@ async function rotateRefresh(rawToken) {
     throw new AppError(401, 'SESSION_EXPIRED', 'Your session has expired. Please log in again.');
   }
 
-  const user = await User.findById(row.userId);
+  // Atomic claim: only one concurrent refresh can rotate a given token. A parallel request that
+  // loses the race gets SESSION_EXPIRED without nuking every session (no false theft alarm).
+  const claimed = await RefreshToken.findOneAndUpdate(
+    { _id: row._id, revokedAt: null },
+    { $set: { revokedAt: new Date() } },
+    { new: true }
+  );
+  if (!claimed) {
+    throw new AppError(401, 'SESSION_EXPIRED', 'Your session has expired. Please log in again.');
+  }
+
+  const user = await User.findById(claimed.userId);
   if (!user) {
     throw new AppError(401, 'SESSION_EXPIRED', 'Your session has expired. Please log in again.');
   }
@@ -87,9 +99,8 @@ async function rotateRefresh(rawToken) {
   const newRefreshToken = signRefreshToken(user._id);
   const newHash = sha256(newRefreshToken);
 
-  row.revokedAt = new Date();
-  row.replacedByHash = newHash;
-  await row.save();
+  claimed.replacedByHash = newHash;
+  await claimed.save();
 
   await RefreshToken.create({
     userId: user._id,

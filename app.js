@@ -1,4 +1,6 @@
 require('dotenv').config();
+// Global read-query maxTimeMS (default 2s) — must load before any model is compiled.
+require('./config/mongooseDefaults');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -20,12 +22,10 @@ const { getPublicState } = require('./services/invoice.service');
 const { buildInvoiceOgMeta, injectOgIntoHtml, escapeHtml } = require('./utils/ogMeta');
 const { renderInvoiceOgCard } = require('./utils/ogCard');
 const seo = require('./utils/seo');
-const { processWebhookEvent, verifyWebhookRequest, paystackConfigured } = require('./services/payment.service');
-const { smsStatus } = require('./utils/sms');
-const { smtpConfigured } = require('./utils/emailService');
-const { isCloudinaryEnabled } = require('./utils/storage');
+const { processWebhookEvent, verifyWebhookRequest } = require('./services/payment.service');
 const { processAutomatedReminders } = require('./services/reminder.service');
-const { pdfHealthLabel } = require('./services/pdf.service');
+const { buildHealthPayload } = require('./utils/health');
+const logger = require('./utils/logger');
 
 const authRoutes = require('./routes/auth.routes');
 const usersRoutes = require('./routes/users.routes');
@@ -195,21 +195,31 @@ function createApp() {
       },
     })
   );
-  app.use(cors({ origin: corsOrigin() }));
+  app.use(
+    cors({
+      origin: corsOrigin(),
+      exposedHeaders: ['Retry-After', 'RateLimit', 'RateLimit-Policy', 'Idempotent-Replayed', 'X-Request-Id', 'x-request-id'],
+    })
+  );
   app.use(compression());
 
-  // Request id + lightweight access log (silent in tests)
+  // Request id + structured access log (silent in tests)
   app.use((req, res, next) => {
     req.id = req.headers['x-request-id'] || crypto.randomUUID();
     res.setHeader('x-request-id', req.id);
-    if (process.env.NODE_ENV !== 'test' && process.env.SILENT !== 'true') {
-      const started = Date.now();
-      res.on('finish', () => {
-        if (!req.originalUrl.startsWith('/uploads/')) {
-          console.log(`${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - started}ms`);
-        }
+    const started = Date.now();
+    res.on('finish', () => {
+      if (req.originalUrl.startsWith('/uploads/')) return;
+      logger.info('request', {
+        event: 'request',
+        requestId: req.id,
+        method: req.method,
+        path: req.originalUrl.split('?')[0],
+        status: res.statusCode,
+        durationMs: Date.now() - started,
+        userId: req.user && req.user._id ? String(req.user._id) : undefined,
       });
-    }
+    });
     next();
   });
 
@@ -297,23 +307,16 @@ function createApp() {
     })
   );
 
+  // Health: real DB ping + provider/circuit-breaker status. 200 when core (DB) is healthy, 503 otherwise.
+  const healthHandler = asyncHandler(async (req, res) => {
+    const payload = await buildHealthPayload();
+    res.status(payload.ok ? 200 : 503).json(payload);
+  });
+  app.get('/health', healthHandler);
+
   // API v1
   const api = express.Router();
-  api.get('/health', (req, res) =>
-    res.json({
-      ok: true,
-      service: 'receipts-online',
-      time: new Date().toISOString(),
-      services: {
-        db: mongoose.connection.readyState === 1,
-        sms: smsStatus(),
-        email: smtpConfigured() ? 'smtp' : 'console',
-        payments: paystackConfigured() ? 'configured' : 'disabled',
-        storage: isCloudinaryEnabled() ? 'cloudinary' : 'local',
-        pdf: pdfHealthLabel(),
-      },
-    })
-  );
+  api.get('/health', healthHandler);
   api.use('/auth', authLimiter, authRoutes);
   api.use('/users', requireAuth, usersRoutes);
   api.use('/buyer', requireAuth, buyerRoutes);

@@ -1,5 +1,9 @@
 const express = require('express');
+const { z } = require('zod');
 const { requireAuth } = require('../middleware/auth');
+const { validate } = require('../middleware/validate');
+const { moneyLimiter } = require('../middleware/rateLimit');
+const { idempotency } = require('../middleware/idempotency');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { safeUser } = require('../utils/user');
@@ -19,10 +23,18 @@ router.get(
   })
 );
 
+const upgradeSchema = z.object({
+  tier: z.enum(PAID_PLAN_IDS).optional(),
+  period: z.enum(['monthly', 'annual']).optional(),
+});
+
 /* POST /api/v1/payments/upgrade  { tier?, period? } — defaults to Pro monthly */
 router.post(
   '/upgrade',
   requireAuth,
+  moneyLimiter,
+  validate({ body: upgradeSchema }),
+  idempotency(),
   asyncHandler(async (req, res) => {
     const result = await initializeUpgrade(req.user, req.body || {});
     res.json(result);

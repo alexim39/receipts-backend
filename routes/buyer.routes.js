@@ -2,7 +2,8 @@ const express = require('express');
 const { z } = require('zod');
 const { validate } = require('../middleware/validate');
 const { asyncHandler } = require('../utils/asyncHandler');
-const { pdfLimiter } = require('../middleware/rateLimit');
+const { pdfLimiter, moneyLimiter } = require('../middleware/rateLimit');
+const { idempotency } = require('../middleware/idempotency');
 const {
   buyerSummary,
   listBuyerReceipts,
@@ -33,6 +34,7 @@ router.get(
 router.get(
   '/receipts',
   asyncHandler(async (req, res) => {
+    res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
     res.json(await listBuyerReceipts(req.user, req.query || {}));
   })
 );
@@ -74,6 +76,8 @@ router.get(
 /* POST /api/v1/buyer/receipts/:id/pay — start a Paystack checkout for this wallet receipt */
 router.post(
   '/receipts/:id/pay',
+  moneyLimiter,
+  idempotency(),
   asyncHandler(async (req, res) => {
     res.json(await startBuyerReceiptPayment(req.user, req.params.id));
   })

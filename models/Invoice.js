@@ -177,6 +177,8 @@ const invoiceSchema = new mongoose.Schema(
 
     isDeleted: { type: Boolean, default: false },
     deletedAt: { type: Date, default: null },
+    /** True when the issuing account deleted itself — hidden from public links (404) but retained for audit. */
+    accountDeleted: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
@@ -199,6 +201,10 @@ invoiceSchema.index(
   { unique: true, partialFilterExpression: { publicSlug: { $type: 'string' } } }
 );
 invoiceSchema.index({ userId: 1, isDeleted: 1, finalizedAt: -1 });
+// Cursor-paginated dashboard list: filter userId + isDeleted, sort finalizedAt/_id descending.
+invoiceSchema.index({ userId: 1, isDeleted: 1, finalizedAt: -1, _id: -1 });
+// Automated reminder scanner: due/overdue, non-draft, non-deleted, non-revoked invoices by dueDate.
+invoiceSchema.index({ isDraft: 1, isDeleted: 1, shareRevoked: 1, status: 1, dueDate: 1 });
 invoiceSchema.index({ userId: 1, status: 1 });
 invoiceSchema.index({ userId: 1, dueDate: 1 });
 invoiceSchema.index({ userId: 1, isDraft: 1, finalizedAt: 1 });

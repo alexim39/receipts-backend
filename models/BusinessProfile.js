@@ -99,6 +99,8 @@ const businessProfileSchema = new mongoose.Schema(
     automatedReminders: { type: Boolean, default: false },
     /** Whether public invoice links show a "Pay online" button when a payout account is connected. */
     onlinePaymentsEnabled: { type: Boolean, default: true },
+    /** Soft-delete marker (account deletion anonymizes the profile but keeps the row). */
+    deletedAt: { type: Date, default: null },
   },
   {
     timestamps: true,

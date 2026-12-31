@@ -3,6 +3,9 @@ const mongoose = require('mongoose');
 const { connectDB } = require('./config/db');
 const { createApp } = require('./app');
 const { startReminderJob } = require('./utils/reminderJob');
+const { startHourlyReconcile, stopHourlyReconcile } = require('./utils/reconcileJob');
+const { processDueJobs } = require('./services/job.service');
+const logger = require('./utils/logger');
 const { smsConfigured } = require('./utils/sms');
 const { smtpConfigured } = require('./utils/emailService');
 const { paystackConfigured } = require('./services/payment.service');
@@ -70,8 +73,25 @@ async function main() {
   await connectDB();
   const app = createApp();
 
-  if (process.env.NODE_ENV !== 'test' && process.env.DISABLE_CRON !== 'true') {
+  let jobWorkerTimer = null;
+  const cronEnabled = process.env.NODE_ENV !== 'test' && process.env.DISABLE_CRON !== 'true';
+  if (cronEnabled) {
     startReminderJob();
+    startHourlyReconcile();
+    // Durable outbox worker: delivers queued side-effects (owner notification emails, …) with retries.
+    let workerBusy = false;
+    jobWorkerTimer = setInterval(async () => {
+      if (workerBusy) return;
+      workerBusy = true;
+      try {
+        await processDueJobs();
+      } catch (err) {
+        logger.error('job worker error', { event: 'job_worker', error: err.message });
+      } finally {
+        workerBusy = false;
+      }
+    }, Number(process.env.JOB_WORKER_INTERVAL_MS || 5000));
+    if (jobWorkerTimer.unref) jobWorkerTimer.unref();
   }
 
   const server = app.listen(PORT, () => {
@@ -85,6 +105,8 @@ async function main() {
   });
 
   const shutdown = () => {
+    if (jobWorkerTimer) clearInterval(jobWorkerTimer);
+    stopHourlyReconcile();
     server.close(async () => {
       await closeBrowser();
       await mongoose.disconnect().catch(() => {});

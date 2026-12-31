@@ -38,7 +38,7 @@ const STARTER_FEATURES = [
   'Share by SMS too',
   'Your custom logo, stamp or signature image',
   'Automatic payment reminders by email & SMS',
-  'Online payments on invoice links (1.25% fee)',
+  'Online payments on invoice links (1% fee)',
 ];
 
 const PRO_FEATURES = [
@@ -51,7 +51,7 @@ const PRO_FEATURES = [
   'Priority WhatsApp support',
   'No “Powered by Receipts.online” footer on your receipts',
   'Higher reminder SMS allowance (100 a month)',
-  'Lower online payment fee (1%)',
+  'Lower online payment fee (0.75%)',
 ];
 
 const BUSINESS_FEATURES = [
@@ -59,7 +59,7 @@ const BUSINESS_FEATURES = [
   'All 10 receipt designs incl. exclusive Heritage Booklet & Noir Prestige',
   'CSV export of invoices & payments',
   'Higher reminder SMS allowance (300 a month)',
-  'Lowest online payment fee (0.75%)',
+  'Lowest online payment fee (0.55%)',
   'Priority WhatsApp support',
 ];
 
@@ -82,7 +82,7 @@ const PLAN_DEFS = {
       premiumTemplates: false,
       businessTemplates: false,
       onlinePayments: true,
-      onlineFeeBps: 150,
+      onlineFeeBps: 125,
       reminderSmsPerMonth: 0,
     },
   },
@@ -104,7 +104,7 @@ const PLAN_DEFS = {
       premiumTemplates: false,
       businessTemplates: false,
       onlinePayments: true,
-      onlineFeeBps: 125,
+      onlineFeeBps: 100,
       reminderSmsPerMonth: 30,
     },
   },
@@ -126,7 +126,7 @@ const PLAN_DEFS = {
       premiumTemplates: true,
       businessTemplates: false,
       onlinePayments: true,
-      onlineFeeBps: 100,
+      onlineFeeBps: 75,
       reminderSmsPerMonth: 100,
     },
   },
@@ -148,7 +148,7 @@ const PLAN_DEFS = {
       premiumTemplates: true,
       businessTemplates: true,
       onlinePayments: true,
-      onlineFeeBps: 75,
+      onlineFeeBps: 55,
       reminderSmsPerMonth: 300,
     },
   },

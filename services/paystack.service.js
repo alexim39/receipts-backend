@@ -6,6 +6,7 @@
  */
 const crypto = require('crypto');
 const { AppError } = require('../utils/AppError');
+const { CircuitOpenError, paystackBreaker } = require('../utils/circuitBreaker');
 
 class PaystackError extends Error {
   constructor(message, { httpStatus = 502, providerCode = '' } = {}) {
@@ -28,48 +29,81 @@ function paystackBaseUrl() {
   return (process.env.PAYSTACK_BASE_URL || 'https://api.paystack.co').trim().replace(/\/$/, '');
 }
 
+function providerDownError() {
+  const snap = paystackBreaker.snapshot();
+  const retryAfter = snap.nextAttemptAt
+    ? Math.max(1, Math.ceil((new Date(snap.nextAttemptAt).getTime() - Date.now()) / 1000))
+    : 60;
+  return new AppError(503, 'PAYMENT_PROVIDER_DOWN', 'The payment provider is temporarily unavailable. Please try again shortly.', {
+    fix: 'Try again in a minute, or use the bank transfer details on this invoice.',
+    meta: { provider: 'paystack', retry_after: retryAfter },
+  });
+}
+
 async function paystackRequest(method, pathname, { body, timeoutMs = 20000 } = {}) {
   const key = paystackKey();
   if (!key) {
     throw new AppError(503, 'PAYMENTS_NOT_CONFIGURED', "Online payments aren't set up yet. Please contact support on WhatsApp.");
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const started = Date.now();
   const safePath = String(pathname).split('?')[0];
-  let res;
   try {
-    res = await fetch(`${paystackBaseUrl()}${pathname}`, {
-      method,
-      headers: {
-        Authorization: `Bearer ${key}`,
-        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        Accept: 'application/json',
-      },
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: controller.signal,
-    });
-  } catch (err) {
-    const aborted = err && (err.name === 'AbortError' || /aborted/i.test(String(err.message || '')));
-    console.error(`[paystack] ${method} ${safePath} ${aborted ? 'timed out' : 'network error'}: ${err.message}`);
-    throw new AppError(502, 'PAYMENT_PROVIDER_ERROR', 'We could not reach the payment provider. Please try again.');
-  } finally {
-    clearTimeout(timer);
-  }
+    return await paystackBreaker.exec(
+      async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const started = Date.now();
+        let res;
+        try {
+          res = await fetch(`${paystackBaseUrl()}${pathname}`, {
+            method,
+            headers: {
+              Authorization: `Bearer ${key}`,
+              ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+              Accept: 'application/json',
+            },
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+            signal: controller.signal,
+          });
+        } catch (err) {
+          const aborted = err && (err.name === 'AbortError' || /aborted/i.test(String(err.message || '')));
+          console.error(`[paystack] ${method} ${safePath} ${aborted ? 'timed out' : 'network error'}: ${err.message}`);
+          throw new AppError(502, 'PAYMENT_PROVIDER_ERROR', 'We could not reach the payment provider. Please try again.');
+        } finally {
+          clearTimeout(timer);
+        }
 
-  let json = null;
-  try {
-    json = await res.json();
-  } catch {
-    json = null;
+        let json = null;
+        try {
+          json = await res.json();
+        } catch {
+          json = null;
+        }
+        if (!res.ok || !json || json.status === false) {
+          const message =
+            (json && (json.message || (json.error && json.error.message))) || `Paystack responded with HTTP ${res.status}`;
+          console.error(`[paystack] ${method} ${safePath} failed (${res.status}, ${Date.now() - started}ms): ${message}`);
+          throw new PaystackError(message, { httpStatus: res.status, providerCode: (json && json.code) || '' });
+        }
+        return json;
+      },
+      {
+        // Count only provider outages (network errors, auth failures, rate limits, 5xx).
+        // Business rejections (400/404/422 invalid account etc.) mean Paystack is healthy.
+        shouldCount: (err) =>
+          !(err instanceof PaystackError) ||
+          err.httpStatus === 401 ||
+          err.httpStatus === 403 ||
+          err.httpStatus === 429 ||
+          err.httpStatus >= 500,
+      }
+    );
+  } catch (err) {
+    if (err instanceof CircuitOpenError) {
+      console.warn(`[paystack] circuit breaker open — failing fast (${method} ${safePath})`);
+      throw providerDownError();
+    }
+    throw err;
   }
-  if (!res.ok || !json || json.status === false) {
-    const message =
-      (json && (json.message || (json.error && json.error.message))) || `Paystack responded with HTTP ${res.status}`;
-    console.error(`[paystack] ${method} ${safePath} failed (${res.status}, ${Date.now() - started}ms): ${message}`);
-    throw new PaystackError(message, { httpStatus: res.status, providerCode: (json && json.code) || '' });
-  }
-  return json;
 }
 
 /** Initialize a checkout. Returns Paystack's data object ({ authorization_url, reference, access_code }). */
@@ -88,10 +122,22 @@ let banksCache = null;
 let banksCacheAt = 0;
 const BANKS_TTL_MS = 24 * 3600 * 1000;
 
-/** Nigerian banks for payout setup (cached in memory for 24h). Returns [{ name, code }] sorted by name. */
+/**
+ * Nigerian banks for payout setup (cached in memory for 24h; stale cache is served if Paystack
+ * is temporarily down instead of failing the payout form). Returns [{ name, code }] sorted by name.
+ */
 async function listBanks({ force = false } = {}) {
   if (!force && banksCache && Date.now() - banksCacheAt < BANKS_TTL_MS) return banksCache;
-  const json = await paystackRequest('GET', '/bank?country=nigeria&currency=NGN&perPage=100');
+  let json;
+  try {
+    json = await paystackRequest('GET', '/bank?country=nigeria&currency=NGN&perPage=100');
+  } catch (err) {
+    if (banksCache && banksCache.length) {
+      console.warn(`[paystack] bank list unavailable (${err.message}) — serving last cached list`);
+      return banksCache;
+    }
+    throw err;
+  }
   const rows = Array.isArray(json.data) ? json.data : [];
   const seen = new Set();
   const banks = [];
@@ -111,6 +157,21 @@ async function listBanks({ force = false } = {}) {
 function clearBanksCache() {
   banksCache = null;
   banksCacheAt = 0;
+}
+
+/**
+ * List recent transactions (used by the hourly reconciliation sweep to catch payments whose
+ * webhook never arrived). `from`/`to` are Dates.
+ */
+async function listTransactions({ from, to, perPage = 100, page = 1 } = {}) {
+  const qs = new URLSearchParams();
+  if (from) qs.set('from', new Date(from).toISOString());
+  if (to) qs.set('to', new Date(to).toISOString());
+  qs.set('perPage', String(perPage));
+  qs.set('page', String(page));
+  qs.set('status', 'success');
+  const json = await paystackRequest('GET', `/transaction?${qs.toString()}`);
+  return Array.isArray(json.data) ? json.data : [];
 }
 
 /** Resolve a NUBAN account name. Returns { account_name, account_number }. */
@@ -231,6 +292,7 @@ module.exports = {
   paystackRequest,
   initializeTransaction,
   verifyTransaction,
+  listTransactions,
   listBanks,
   clearBanksCache,
   resolveAccount,

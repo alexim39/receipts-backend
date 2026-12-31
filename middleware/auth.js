@@ -11,7 +11,7 @@ async function requireAuth(req, res, next) {
     }
     const payload = verifyAccessToken(token);
     const user = await User.findById(payload.sub);
-    if (!user) throw new AppError(401, 'UNAUTHORIZED', 'Please log in to continue.');
+    if (!user || user.deletedAt) throw new AppError(401, 'UNAUTHORIZED', 'Please log in to continue.');
     req.user = user;
     next();
   } catch (err) {
@@ -30,8 +30,8 @@ async function optionalAuth(req, res, next) {
     const [scheme, token] = header.split(' ');
     if (scheme === 'Bearer' && token) {
       const payload = verifyAccessToken(token);
-      const user = await User.findById(payload.sub).select('_id').lean();
-      if (user) req.user = user;
+      const user = await User.findById(payload.sub).select('_id deletedAt').lean();
+      if (user && !user.deletedAt) req.user = user;
     }
   } catch {
     // Ignore invalid/expired tokens — analytics requests are always allowed anonymously.

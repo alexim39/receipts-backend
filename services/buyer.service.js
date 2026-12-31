@@ -13,7 +13,13 @@ const mongoose = require('mongoose');
 const Invoice = require('../models/Invoice');
 const { AppError } = require('../utils/AppError');
 const { currencySymbol, paystackCallbackBaseUrl } = require('../utils/constants');
-const { publicInvoicePayload, claimInvoicePayment } = require('./invoice.service');
+const {
+  publicInvoicePayload,
+  claimInvoicePayment,
+  encodeCursor,
+  decodeCursor,
+  logSearchMiss,
+} = require('./invoice.service');
 const onlinePayments = require('./onlinePayment.service');
 
 function escapeRegex(value) {
@@ -131,6 +137,7 @@ async function buyerSummary(user) {
 async function listBuyerReceipts(user, query = {}) {
   const page = Math.max(1, parseInt(query.page || '1', 10) || 1);
   const limit = Math.min(50, Math.max(1, parseInt(query.limit || '20', 10) || 20));
+  const oldest = query.sort === 'oldest';
   const and = [buyerMatchFilter(user)];
 
   if (query.status && ['UNPAID', 'PARTIAL', 'PAID'].includes(query.status)) {
@@ -143,28 +150,56 @@ async function listBuyerReceipts(user, query = {}) {
       $or: [{ 'businessSnapshot.businessName': rx }, { invoiceNumber: rx }, { receiptNumber: rx }],
     });
   }
-  const filter = { $and: and };
-  const sort = query.sort === 'oldest' ? { finalizedAt: 1, createdAt: 1 } : { finalizedAt: -1, createdAt: -1 };
+  const baseFilter = { $and: and };
+  const sort = oldest ? { finalizedAt: 1, createdAt: 1, _id: 1 } : { finalizedAt: -1, createdAt: -1, _id: -1 };
 
-  const [docs, total] = await Promise.all([
-    Invoice.find(filter)
-      .sort(sort)
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .select(
-        'documentType invoiceNumber receiptNumber status issueDate dueDate grandTotalMinor amountPaidMinor balanceDueMinor customer.phone customer.email businessSnapshot.businessName businessSnapshot.logoUrl businessSnapshot.currencyCode publicSlug shareRevoked savedByUserIds finalizedAt createdAt'
-      )
-      .lean(),
-    Invoice.countDocuments(filter),
-  ]);
+  const cursor = !oldest ? decodeCursor(query.cursor) : null;
+  const filter = cursor
+    ? {
+        $and: [
+          baseFilter,
+          {
+            $or: [
+              { finalizedAt: { $lt: cursor.finalizedAt } },
+              { finalizedAt: cursor.finalizedAt, _id: { $lt: cursor.id } },
+            ],
+          },
+        ],
+      }
+    : baseFilter;
 
-  return {
+  const docsQuery = Invoice.find(filter)
+    .sort(sort)
+    .limit(limit + 1)
+    .select(
+      'documentType invoiceNumber receiptNumber status issueDate dueDate grandTotalMinor amountPaidMinor balanceDueMinor customer.phone customer.email businessSnapshot.businessName businessSnapshot.logoUrl businessSnapshot.currencyCode publicSlug shareRevoked savedByUserIds finalizedAt createdAt'
+    )
+    .lean();
+  if (!cursor) docsQuery.skip((page - 1) * limit);
+
+  const [fetched, total] = await Promise.all([docsQuery, Invoice.countDocuments(baseFilter)]);
+  const hasMore = fetched.length > limit;
+  const docs = hasMore ? fetched.slice(0, limit) : fetched;
+  const nextCursor = hasMore && !oldest && docs.length ? encodeCursor(docs[docs.length - 1]) : null;
+
+  const response = {
     items: docs.map((d) => listItem(d, user)),
     page,
     limit,
     total,
     totalPages: Math.max(1, Math.ceil(total / limit)),
+    hasMore,
+    nextCursor,
   };
+  if (!docs.length) {
+    if (q) {
+      await logSearchMiss(user._id, 'buyer_receipts', q);
+      response.meta = { reason: 'no_matches', next_action: 'clear_search' };
+    } else {
+      response.meta = { reason: 'no_receipts_yet', next_action: 'none' };
+    }
+  }
+  return response;
 }
 
 async function findBuyerInvoice(user, id) {

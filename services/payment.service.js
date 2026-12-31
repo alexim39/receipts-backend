@@ -5,6 +5,7 @@ const PlanOrder = require('../models/PlanOrder');
 const planService = require('./plan.service');
 const { tierPriceMinor, tierPeriodDays } = require('./entitlements');
 const { AppError } = require('../utils/AppError');
+const { logAudit } = require('../utils/audit');
 const { proPriceNgn, paystackCallbackBaseUrl, PAID_PLAN_IDS } = require('../utils/constants');
 const { safeUser } = require('../utils/user');
 const paystack = require('./paystack.service');
@@ -121,12 +122,35 @@ async function settlePlanOrder(orderId, { wait = true } = {}) {
   try {
     const user = await User.findById(claimed.userId);
     if (!user) throw new AppError(404, 'NOT_FOUND', 'We could not find the account for this checkout.');
+    const before = { plan: user.plan, planPeriod: user.planPeriod || 'monthly', planRenewsAt: user.planRenewsAt || null };
     await planService.applyPlanOrder(user, claimed, new Date());
     claimed.status = 'applied';
     claimed.appliedAt = new Date();
     claimed.newRenewsAt = user.planRenewsAt;
     claimed.processingAt = null;
     await claimed.save();
+    await logAudit({
+      actorType: 'system',
+      actorName: 'paystack',
+      action: 'plan.order_applied',
+      entityType: 'PlanOrder',
+      entityId: claimed._id,
+      ownerUserId: user._id,
+      amountMinor: claimed.amountDueMinor || 0,
+      currencyCode: claimed.currency || 'NGN',
+      before,
+      after: { plan: user.plan, planPeriod: user.planPeriod, planRenewsAt: user.planRenewsAt },
+      meta: {
+        reference: claimed.reference,
+        changeType: claimed.changeType,
+        fromTier: claimed.fromTier,
+        toTier: claimed.toTier,
+        fromPeriod: claimed.fromPeriod,
+        toPeriod: claimed.toPeriod,
+        listPriceMinor: claimed.listPriceMinor,
+        creditMinor: claimed.creditMinor || 0,
+      },
+    });
     return { order: claimed, user };
   } catch (err) {
     // Release the claim so a retry can apply the already-paid order.
@@ -170,6 +194,12 @@ async function initializeUpgrade(user, body = {}) {
         quote,
         order: orderSummary(settled.order),
         user: safeUser(settled.user),
+        next_steps: {
+          action: 'plan_active',
+          tier: quote.tier,
+          period: quote.period,
+          renews_at: settled.user.planRenewsAt || null,
+        },
       };
     } catch (err) {
       await PlanOrder.updateOne({ _id: order._id, status: { $in: ['pending', 'processing'] } }, { $set: { status: 'failed', processingAt: null } }).catch(() => {});
@@ -232,6 +262,11 @@ async function initializeUpgrade(user, body = {}) {
     creditMinor: quote.creditMinor,
     quote,
     order: orderSummary(order),
+    next_steps: {
+      action: 'complete_payment',
+      authorization_url: data.authorization_url,
+      reference: providerReference,
+    },
   };
 }
 
@@ -331,103 +366,196 @@ async function verifyUpgrade(user, reference) {
   return { user: updated, order: null };
 }
 
+function eventIdFor(event, dataObj) {
+  return String(
+    dataObj && dataObj.id
+      ? `${event.event}:${dataObj.id}`
+      : `${event.event}:${(dataObj && (dataObj.reference || dataObj.transaction_reference)) || 'unknown'}`
+  );
+}
+
 /**
- * Process a verified Paystack webhook event. Returns { received: true }.
+ * Apply the business effects of a verified Paystack event (no inbox handling).
  * Handles:
  *  - charge.success with purpose 'receipts-online-pro' → settle the matching PlanOrder (idempotent)
  *    or legacy direct activation when no order exists
  *  - charge.success with purpose 'invoice-payment' → credit the invoice (receipt conversion on full payment)
  *  - refund.processed / charge.refunded → reverse the matching online payment
  *  - dispute events → logged for manual review (no automatic reversal)
+ * Throws on transient failures so the caller can record the event as failed and retry later.
+ */
+async function handleWebhookEvent(event) {
+  if (!event || !event.event) return;
+  const dataObj = event.data || {};
+  if (event.event === 'charge.success' && event.data) {
+    const data = event.data;
+    const meta = data.metadata || {};
+    if (meta.purpose === 'receipts-online-pro') {
+      const userId = meta.userId;
+      const orderRef = String(meta.orderReference || data.reference || '');
+      const order = orderRef ? await findOrderByReference(orderRef) : null;
+      if (order) {
+        const amountOk = Number(data.amount) >= Number(order.amountDueMinor);
+        const currencyOk = !data.currency || String(data.currency).toUpperCase() === 'NGN';
+        const userOk = String(userId || '') === String(order.userId);
+        const refOk = !meta.orderReference || String(meta.orderReference) === String(order.reference);
+        const tierOk = !meta.tier || meta.tier === order.toTier;
+        const periodOk = !meta.period || meta.period === order.toPeriod;
+        if (amountOk && currencyOk && userOk && refOk && tierOk && periodOk) {
+          const settled = await settlePlanOrder(order._id, { wait: false });
+          if (settled) {
+            console.log(`[paystack] plan order applied ref=${order.reference} user=${order.userId} ${order.changeType} → ${order.toTier}/${order.toPeriod}`);
+          }
+        } else {
+          console.warn(`[paystack] plan webhook mismatch for ref=${orderRef} — not applied`);
+        }
+      } else {
+        // Legacy direct webhook (no order record): full-price activation.
+        const { tier, period } = normalizeOrder(meta);
+        if (userId && Number(data.amount) >= tierPriceMinor(tier, period)) {
+          const user = await User.findById(userId);
+          if (user) await planService.activatePlan(user, tier, { period, days: tierPeriodDays(tier, period) });
+        }
+      }
+    } else if (meta.purpose === 'invoice-payment') {
+      const result = await onlinePayments.settleOnlinePaymentFromData(data);
+      console.log(
+        `[paystack] online invoice payment ref=${result.reference} invoice=${result.invoice && result.invoice.invoiceNumber} status=${result.invoice && result.invoice.status}${result.replayed ? ' (already credited)' : ''}`
+      );
+    }
+  } else if (event.event === 'refund.processed' || event.event === 'charge.refunded') {
+    const reference =
+      dataObj.transaction_reference ||
+      dataObj.reference ||
+      (dataObj.transaction && dataObj.transaction.reference) ||
+      '';
+    if (reference) {
+      await onlinePayments.reverseOnlinePaymentByReference(reference, event.event);
+    }
+  } else if (String(event.event).startsWith('charge.dispute')) {
+    const reference = (dataObj.transaction && dataObj.transaction.reference) || dataObj.reference || '';
+    console.warn(`[paystack] dispute event ${event.event} reference=${reference} — review in the Paystack dashboard`);
+  }
+}
+
+async function flagWebhookFailure(event, err) {
+  try {
+    const meta = (event.data && event.data.metadata) || {};
+    if (event.event === 'charge.success' && meta.purpose === 'invoice-payment' && event.data && event.data.reference) {
+      await onlinePayments.flagPayment({
+        kind: 'invalid_payment',
+        reference: String(event.data.reference),
+        invoiceId: meta.invoiceId,
+        invoiceNumber: meta.invoiceNumber || '',
+        businessId: meta.businessId,
+        userId: meta.userId,
+        amountMinor: Number(event.data.amount) || 0,
+        currency: event.data.currency || '',
+        details: { event: event.event, error: String((err && err.message) || err).slice(0, 200) },
+      });
+    }
+  } catch (flagErr) {
+    console.error(`[paystack] webhook flag error: ${flagErr.message}`);
+  }
+}
+
+async function finishWebhookRow(row, event) {
+  try {
+    await handleWebhookEvent(event);
+    await WebhookEvent.updateOne(
+      { _id: row._id },
+      { $set: { status: 'processed', processedAt: new Date(), lastError: '', lockedAt: null } }
+    );
+  } catch (err) {
+    console.error(`[paystack] webhook ${event && event.event} processing error: ${err.message}`);
+    // Business-rule rejection (4xx) won't succeed on retry → stop retrying but keep the event visible.
+    const permanent = err instanceof AppError && err.status < 500;
+    await WebhookEvent.updateOne(
+      { _id: row._id },
+      {
+        $set: {
+          status: 'failed',
+          lastError: String((err && err.message) || err).slice(0, 300),
+          lockedAt: null,
+          ...(permanent ? { attempts: 8 } : {}),
+        },
+      }
+    ).catch(() => {});
+    await flagWebhookFailure(event, err);
+  }
+  return { received: true };
+}
+
+/**
+ * Process a verified Paystack webhook event with a durable inbox. Always acknowledges
+ * ({ received: true }) so Paystack does not hammer the endpoint; failures are stored on the
+ * WebhookEvent row and retried by the hourly reconcile job.
  */
 async function processWebhookEvent(event) {
   if (!event || !event.event) return { received: true };
   const dataObj = event.data || {};
-  const eventId = String(
-    dataObj.id ? `${event.event}:${dataObj.id}` : `${event.event}:${dataObj.reference || dataObj.transaction_reference || 'unknown'}`
-  );
+  const eventId = eventIdFor(event, dataObj);
 
-  // Dedupe by event id (unique index). Ignore duplicates quietly.
+  let row = null;
   try {
-    await WebhookEvent.create({ eventId, provider: 'paystack', type: event.event });
+    row = await WebhookEvent.create({
+      eventId,
+      provider: 'paystack',
+      type: event.event,
+      status: 'processing',
+      attempts: 1,
+      lockedAt: new Date(),
+      payload: event,
+    });
   } catch (err) {
-    if (err && err.code === 11000) return { received: true };
-    throw err;
+    if (!err || err.code !== 11000) throw err;
+    // Duplicate delivery: ignore if already processed; retry if a previous attempt failed; ignore if in-flight.
+    const now = new Date();
+    const staleBefore = new Date(now.getTime() - 5 * 60 * 1000);
+    row = await WebhookEvent.findOneAndUpdate(
+      {
+        eventId,
+        $or: [
+          { status: { $in: ['received', 'failed'] } },
+          { status: 'processing', lockedAt: { $lt: staleBefore } },
+        ],
+      },
+      { $set: { status: 'processing', lockedAt: now, lastError: '' }, $inc: { attempts: 1 } },
+      { new: true }
+    );
+    if (!row) return { received: true };
   }
+  return finishWebhookRow(row, event);
+}
 
-  try {
-    if (event.event === 'charge.success' && event.data) {
-      const data = event.data;
-      const meta = data.metadata || {};
-      if (meta.purpose === 'receipts-online-pro') {
-        const userId = meta.userId;
-        const orderRef = String(meta.orderReference || data.reference || '');
-        const order = orderRef ? await findOrderByReference(orderRef) : null;
-        if (order) {
-          const amountOk = Number(data.amount) >= Number(order.amountDueMinor);
-          const currencyOk = !data.currency || String(data.currency).toUpperCase() === 'NGN';
-          const userOk = String(userId || '') === String(order.userId);
-          const refOk = !meta.orderReference || String(meta.orderReference) === String(order.reference);
-          const tierOk = !meta.tier || meta.tier === order.toTier;
-          const periodOk = !meta.period || meta.period === order.toPeriod;
-          if (amountOk && currencyOk && userOk && refOk && tierOk && periodOk) {
-            const settled = await settlePlanOrder(order._id, { wait: false });
-            if (settled) {
-              console.log(`[paystack] plan order applied ref=${order.reference} user=${order.userId} ${order.changeType} → ${order.toTier}/${order.toPeriod}`);
-            }
-          } else {
-            console.warn(`[paystack] plan webhook mismatch for ref=${orderRef} — not applied`);
-          }
-        } else {
-          // Legacy direct webhook (no order record): full-price activation.
-          const { tier, period } = normalizeOrder(meta);
-          if (userId && Number(data.amount) >= tierPriceMinor(tier, period)) {
-            const user = await User.findById(userId);
-            if (user) await planService.activatePlan(user, tier, { period, days: tierPeriodDays(tier, period) });
-          }
-        }
-      } else if (meta.purpose === 'invoice-payment') {
-        const result = await onlinePayments.settleOnlinePaymentFromData(data);
-        console.log(
-          `[paystack] online invoice payment ref=${result.reference} invoice=${result.invoice && result.invoice.invoiceNumber} status=${result.invoice && result.invoice.status}${result.replayed ? ' (already credited)' : ''}`
-        );
-      }
-    } else if (event.event === 'refund.processed' || event.event === 'charge.refunded') {
-      const reference =
-        dataObj.transaction_reference ||
-        dataObj.reference ||
-        (dataObj.transaction && dataObj.transaction.reference) ||
-        '';
-      if (reference) {
-        await onlinePayments.reverseOnlinePaymentByReference(reference, event.event);
-      }
-    } else if (String(event.event).startsWith('charge.dispute')) {
-      const reference = (dataObj.transaction && dataObj.transaction.reference) || dataObj.reference || '';
-      console.warn(`[paystack] dispute event ${event.event} reference=${reference} — review in the Paystack dashboard`);
-    }
-  } catch (err) {
-    // Never fail the webhook acknowledgement for a business-rule mismatch; log for follow-up.
-    console.error(`[paystack] webhook ${event.event} processing error: ${err.message}`);
-    try {
-      const meta = (event.data && event.data.metadata) || {};
-      if (event.event === 'charge.success' && meta.purpose === 'invoice-payment' && event.data && event.data.reference) {
-        await onlinePayments.flagPayment({
-          kind: 'invalid_payment',
-          reference: String(event.data.reference),
-          invoiceId: meta.invoiceId,
-          invoiceNumber: meta.invoiceNumber || '',
-          businessId: meta.businessId,
-          userId: meta.userId,
-          amountMinor: Number(event.data.amount) || 0,
-          currency: event.data.currency || '',
-          details: { event: event.event, error: String(err.message || err).slice(0, 200) },
-        });
-      }
-    } catch (flagErr) {
-      console.error(`[paystack] webhook flag error: ${flagErr.message}`);
-    }
+/** Retry failed (or stale-processing) webhook events — called by the hourly reconcile job. */
+async function retryFailedWebhooks({ limit = 25 } = {}) {
+  const now = new Date();
+  const staleBefore = new Date(now.getTime() - 10 * 60 * 1000);
+  await WebhookEvent.updateMany(
+    { status: 'processing', lockedAt: { $lt: staleBefore } },
+    { $set: { status: 'failed', lockedAt: null, lastError: 'processing lock expired' } }
+  ).catch(() => {});
+
+  const rows = await WebhookEvent.find({ status: 'failed', attempts: { $lt: 8 }, payload: { $ne: null } })
+    .sort({ createdAt: 1 })
+    .limit(limit)
+    .select('_id');
+  let retried = 0;
+  let recovered = 0;
+  for (const candidate of rows) {
+    const claimed = await WebhookEvent.findOneAndUpdate(
+      { _id: candidate._id, status: 'failed' },
+      { $set: { status: 'processing', lockedAt: new Date(), lastError: '' }, $inc: { attempts: 1 } },
+      { new: true }
+    );
+    if (!claimed || !claimed.payload) continue;
+    retried += 1;
+    await finishWebhookRow(claimed, claimed.payload);
+    const after = await WebhookEvent.findById(claimed._id).select('status').lean();
+    if (after && after.status === 'processed') recovered += 1;
   }
-  return { received: true };
+  return { retried, recovered };
 }
 
 module.exports = {
@@ -437,6 +565,9 @@ module.exports = {
   verifyWebhookSignature,
   verifyWebhookRequest,
   processWebhookEvent,
+  handleWebhookEvent,
+  retryFailedWebhooks,
+  settlePlanOrder,
   orderSummary,
   proPriceNgn,
 };

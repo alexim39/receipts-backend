@@ -4,6 +4,8 @@ const { z } = require('zod');
 const BusinessProfile = require('../models/BusinessProfile');
 const Invoice = require('../models/Invoice');
 const { validate } = require('../middleware/validate');
+const { moneyLimiter } = require('../middleware/rateLimit');
+const { idempotency } = require('../middleware/idempotency');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { normalizePhone } = require('../utils/phone');
@@ -38,12 +40,24 @@ const phoneListItem = z
     return normalized;
   });
 
+/** Only our own stored media URLs are accepted — blocks hot-linking arbitrary external hosts. */
+function isAllowedMediaUrl(value) {
+  if (typeof value !== 'string') return false;
+  if (value.startsWith('/uploads/')) return !value.includes('..');
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname === 'res.cloudinary.com';
+  } catch {
+    return false;
+  }
+}
+
 const mediaUrlSchema = z.preprocess(
   (value) => (value === '' || value === null ? null : value),
   z
     .string()
     .max(2048)
-    .refine((v) => v.startsWith('/uploads/') || /^https?:\/\//i.test(v), 'Please upload the image again.')
+    .refine(isAllowedMediaUrl, 'Please upload the image again.')
     .nullable()
     .optional()
 );
@@ -470,7 +484,9 @@ router.get(
 /* PUT /api/v1/business/payment-account — verify the bank account & connect it for online payments */
 router.put(
   '/payment-account',
+  moneyLimiter,
   validate({ body: paymentAccountSchema }),
+  idempotency(),
   asyncHandler(async (req, res) => {
     const paymentAccount = await onlinePayments.connectPaymentAccount(req.user, req.body);
     const summary = await onlinePayments.getPaymentAccountSummary(req.user);
@@ -481,6 +497,7 @@ router.put(
 /* DELETE /api/v1/business/payment-account — stop online payments (account is kept for re-connecting) */
 router.delete(
   '/payment-account',
+  moneyLimiter,
   asyncHandler(async (req, res) => {
     const paymentAccount = await onlinePayments.disconnectPaymentAccount(req.user);
     const summary = await onlinePayments.getPaymentAccountSummary(req.user);

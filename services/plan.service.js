@@ -348,7 +348,13 @@ async function runDailyMaintenance(now = new Date()) {
   );
 
   const cutoff = new Date(now.getTime() - SOFT_DELETE_RETENTION_DAYS * 86400000);
-  const purged = await Invoice.deleteMany({ isDeleted: true, deletedAt: { $lte: cutoff } });
+  // Normal user-deleted (trash) invoices are purged after 30 days. Invoices retained from a
+  // deleted account (accountDeleted) stay as financial/audit records for counterparties.
+  const purged = await Invoice.deleteMany({
+    isDeleted: true,
+    accountDeleted: { $ne: true },
+    deletedAt: { $lte: cutoff },
+  });
 
   const today = todayWAT(now);
   const soon = addDays(today, 3);

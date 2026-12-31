@@ -8,6 +8,7 @@ const BusinessProfile = require('../models/BusinessProfile');
 const { resolveAcquisition } = require('../utils/acquisition');
 const { validate } = require('../middleware/validate');
 const { requireAuth } = require('../middleware/auth');
+const { loginLimiter, otpLimiter } = require('../middleware/rateLimit');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { normalizePhone, maskPhone } = require('../utils/phone');
@@ -38,6 +39,13 @@ function channelHint(otp) {
 }
 
 const router = express.Router();
+
+// Constant-cost dummy hash so a missing account takes as long as a wrong password (no timing enumeration).
+let dummyPasswordHash = null;
+function getDummyPasswordHash() {
+  if (!dummyPasswordHash) dummyPasswordHash = bcrypt.hashSync('receipts-online-timing-equalizer', 12);
+  return dummyPasswordHash;
+}
 
 const phoneField = z
   .string({ required_error: 'Enter your phone number', invalid_type_error: 'Enter your phone number' })
@@ -109,25 +117,26 @@ function devOtpField(devOtp) {
 async function findByIdentifier(identifier) {
   const raw = String(identifier || '').trim();
   if (raw.includes('@')) {
-    return User.findOne({ email: raw.toLowerCase() });
+    return User.findOne({ email: raw.toLowerCase(), deletedAt: null });
   }
   const phone = normalizePhone(raw) || raw;
-  return User.findOne({ phone });
+  return User.findOne({ phone, deletedAt: null });
 }
 
 /* POST /api/v1/auth/register */
 router.post(
   '/register',
+  otpLimiter,
   validate({ body: registerSchema }),
   asyncHandler(async (req, res) => {
     const { fullName, phone, password, email, attribution } = req.body;
 
-    let user = await User.findOne({ phone });
+    let user = await User.findOne({ phone, deletedAt: null });
     if (user && user.phoneVerified) {
       throw new AppError(409, 'PHONE_TAKEN', 'This phone number is already registered. Try logging in instead.');
     }
     if (email) {
-      const emailOwner = await User.findOne({ email });
+      const emailOwner = await User.findOne({ email, deletedAt: null });
       if (emailOwner && (!user || String(emailOwner._id) !== String(user._id))) {
         throw new AppError(409, 'EMAIL_TAKEN', 'That email is already used by another account.', {
           fields: { email: 'That email is already used by another account' },
@@ -182,6 +191,7 @@ router.post(
 /* POST /api/v1/auth/verify-otp */
 router.post(
   '/verify-otp',
+  loginLimiter,
   validate({ body: verifyOtpSchema }),
   asyncHandler(async (req, res) => {
     const { phone, code } = req.body;
@@ -205,6 +215,7 @@ router.post(
 /* POST /api/v1/auth/resend-otp */
 router.post(
   '/resend-otp',
+  otpLimiter,
   validate({ body: resendOtpSchema }),
   asyncHandler(async (req, res) => {
     const { phone, purpose } = req.body;
@@ -226,15 +237,13 @@ router.post(
 /* POST /api/v1/auth/login */
 router.post(
   '/login',
+  loginLimiter,
   validate({ body: loginSchema }),
   asyncHandler(async (req, res) => {
     const { identifier, password } = req.body;
     const user = await findByIdentifier(identifier);
-    if (!user) {
-      throw new AppError(401, 'INVALID_CREDENTIALS', 'That phone/email or password is not correct.');
-    }
-    const ok = await bcrypt.compare(password, user.passwordHash);
-    if (!ok) {
+    const ok = await bcrypt.compare(password, user ? user.passwordHash : getDummyPasswordHash());
+    if (!user || !ok) {
       throw new AppError(401, 'INVALID_CREDENTIALS', 'That phone/email or password is not correct.');
     }
 
@@ -261,6 +270,7 @@ router.post(
 /* POST /api/v1/auth/otp/request */
 router.post(
   '/otp/request',
+  otpLimiter,
   validate({ body: otpRequestSchema }),
   asyncHandler(async (req, res) => {
     const { phone } = req.body;
@@ -282,6 +292,7 @@ router.post(
 /* POST /api/v1/auth/otp/login */
 router.post(
   '/otp/login',
+  loginLimiter,
   validate({ body: verifyOtpSchema }),
   asyncHandler(async (req, res) => {
     const { phone, code } = req.body;
@@ -304,6 +315,7 @@ router.post(
 /* POST /api/v1/auth/forgot-password */
 router.post(
   '/forgot-password',
+  otpLimiter,
   validate({ body: forgotSchema }),
   asyncHandler(async (req, res) => {
     const user = await findByIdentifier(req.body.identifier);
@@ -326,6 +338,7 @@ router.post(
 /* POST /api/v1/auth/verify-reset-otp */
 router.post(
   '/verify-reset-otp',
+  loginLimiter,
   validate({ body: verifyResetSchema }),
   asyncHandler(async (req, res) => {
     const user = await findByIdentifier(req.body.identifier);

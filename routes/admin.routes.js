@@ -7,6 +7,9 @@ const Invoice = require('../models/Invoice');
 const ReferralVisit = require('../models/ReferralVisit');
 const ReminderLog = require('../models/ReminderLog');
 const AdminAudit = require('../models/AdminAudit');
+const AuditLog = require('../models/AuditLog');
+const WebhookEvent = require('../models/WebhookEvent');
+const Job = require('../models/Job');
 const PaymentFlag = require('../models/PaymentFlag');
 const { validate } = require('../middleware/validate');
 const { requireAdmin } = require('../middleware/admin');
@@ -17,10 +20,8 @@ const { normalizePhone } = require('../utils/phone');
 const { resolveEntitlements, tierPriceMinor, PLAN_DEFS } = require('../services/entitlements');
 const { activatePlan } = require('../services/plan.service');
 const { PAID_PLAN_IDS, PLAN_IDS } = require('../utils/constants');
-const { smsStatus } = require('../utils/sms');
-const { smtpConfigured } = require('../utils/emailService');
-const { paystackConfigured } = require('../services/payment.service');
-const { isCloudinaryEnabled } = require('../utils/storage');
+const { buildHealthPayload } = require('../utils/health');
+const { getJobStats } = require('../services/job.service');
 const { getInstallStats } = require('../services/appInstall.service');
 
 const router = express.Router();
@@ -208,6 +209,7 @@ router.get(
   '/overview',
   asyncHandler(async (req, res) => {
     const now = new Date();
+    const d1 = new Date(now.getTime() - 86400000);
     const d7 = new Date(now.getTime() - 7 * 86400000);
     const d30 = new Date(now.getTime() - 30 * 86400000);
 
@@ -390,6 +392,27 @@ router.get(
 
     const onlineSummary = await getOnlinePaymentSummary();
 
+    // Live health snapshot + failure counters for the overview "System health & failures" card.
+    const [health, webhooksFailed, webhooksRetryable, webhooksProcessing, webhooksProcessed24h, jobStats] = await Promise.all([
+      buildHealthPayload(),
+      WebhookEvent.countDocuments({ status: 'failed' }),
+      WebhookEvent.countDocuments({ status: 'failed', attempts: { $lt: 8 } }),
+      WebhookEvent.countDocuments({ status: 'processing' }),
+      WebhookEvent.countDocuments({ status: 'processed', processedAt: { $gte: d1 } }),
+      getJobStats(),
+    ]);
+    const failures = {
+      webhooks: {
+        failed: webhooksFailed,
+        retryable: webhooksRetryable,
+        processing: webhooksProcessing,
+        processed24h: webhooksProcessed24h,
+      },
+      jobs: jobStats,
+      paymentFlags: { open: onlineSummary.openFlags },
+      total: webhooksFailed + jobStats.failed + onlineSummary.openFlags,
+    };
+
     const attr = attrAgg[0] || { total: 0, verified: 0, receiptReferrals: 0, campaignReferrals: 0, paying: 0 };
     const acquisition = {
       attributed: attr.total,
@@ -487,13 +510,24 @@ router.get(
         email30d: (reminderAgg.find((r) => r._id.channel === 'email') || {}).sent || 0,
         sms30d: (reminderAgg.find((r) => r._id.channel === 'sms') || {}).sent || 0,
       },
+      health: {
+        ok: health.ok,
+        status: health.status,
+        time: health.time,
+        dbState: health.services.dbState,
+        circuitBreakers: health.services.circuitBreakers,
+      },
+      failures,
       services: {
-        db: mongoose.connection.readyState === 1,
-        sms: smsStatus(),
-        email: smtpConfigured() ? 'smtp' : 'console',
-        payments: paystackConfigured() ? 'configured' : 'disabled',
-        storage: isCloudinaryEnabled() ? 'cloudinary' : 'local',
-        onlinePayments: require('../services/onlinePayment.service').onlinePaymentsReady(),
+        db: health.services.db,
+        dbState: health.services.dbState,
+        sms: health.services.sms,
+        email: health.services.email,
+        payments: health.services.payments,
+        storage: health.services.storage,
+        pdf: health.services.pdf,
+        onlinePayments: health.services.onlinePayments,
+        circuitBreakers: health.services.circuitBreakers,
       },
       recentUsers: recentUsers.map((u) => adminUserRow(u, { businessName: bizByUser.get(String(u._id)) || '' })),
       recentAudit: recentAudit.map((a) => ({
@@ -757,6 +791,120 @@ router.get(
       limit,
       total,
       totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  })
+);
+
+/* GET /api/v1/admin/audit/money — money & ownership audit trail (who, when, how much, before/after) */
+router.get(
+  '/audit/money',
+  asyncHandler(async (req, res) => {
+    const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || '50', 10) || 50));
+    const filter = {};
+    const action = String(req.query.action || '').trim().slice(0, 80);
+    if (action) filter.action = action;
+    const invoiceId = String(req.query.invoiceId || '').trim();
+    if (invoiceId && mongoose.isValidObjectId(invoiceId)) filter.invoiceId = invoiceId;
+    const [rows, total] = await Promise.all([
+      AuditLog.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      AuditLog.countDocuments(filter),
+    ]);
+    res.json({
+      items: rows.map((a) => ({
+        id: String(a._id),
+        actorId: a.actorId ? String(a.actorId) : null,
+        actorType: a.actorType,
+        actorName: a.actorName,
+        action: a.action,
+        entityType: a.entityType,
+        entityId: a.entityId,
+        invoiceId: a.invoiceId ? String(a.invoiceId) : null,
+        invoiceNumber: a.invoiceNumber || '',
+        businessId: a.businessId ? String(a.businessId) : null,
+        amountMinor: typeof a.amountMinor === 'number' ? a.amountMinor : null,
+        currencyCode: a.currencyCode || 'NGN',
+        before: a.before,
+        after: a.after,
+        meta: a.meta,
+        requestId: a.requestId || '',
+        createdAt: a.createdAt,
+      })),
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  })
+);
+
+/* GET /api/v1/admin/webhooks?status=failed — webhook inbox visibility (retries, failures, attempts) */
+router.get(
+  '/webhooks',
+  asyncHandler(async (req, res) => {
+    const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || '25', 10) || 25));
+    const status = String(req.query.status || '').toLowerCase();
+    const filter = ['received', 'processing', 'processed', 'failed'].includes(status) ? { status } : {};
+    const [rows, total] = await Promise.all([
+      WebhookEvent.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).select('-payload').lean(),
+      WebhookEvent.countDocuments(filter),
+    ]);
+    res.json({
+      items: rows.map((w) => ({
+        id: String(w._id),
+        eventId: w.eventId,
+        type: w.type,
+        status: w.status,
+        attempts: w.attempts || 0,
+        lastError: w.lastError || '',
+        processedAt: w.processedAt || null,
+        createdAt: w.createdAt,
+      })),
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  })
+);
+
+/* GET /api/v1/admin/jobs?status=pending|processing|done|failed — durable outbox visibility */
+router.get(
+  '/jobs',
+  asyncHandler(async (req, res) => {
+    const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit || '25', 10) || 25));
+    const status = String(req.query.status || '').toLowerCase();
+    const filter = ['pending', 'processing', 'done', 'failed'].includes(status) ? { status } : {};
+    const [rows, total, pending, processing, done, failed] = await Promise.all([
+      Job.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+      Job.countDocuments(filter),
+      Job.countDocuments({ status: 'pending' }),
+      Job.countDocuments({ status: 'processing' }),
+      Job.countDocuments({ status: 'done' }),
+      Job.countDocuments({ status: 'failed' }),
+    ]);
+    res.json({
+      items: rows.map((j) => ({
+        id: String(j._id),
+        type: j.type,
+        status: j.status,
+        attempts: j.attempts || 0,
+        maxAttempts: j.maxAttempts || 5,
+        tag: (j.payload && j.payload.tag) || '',
+        invoiceId: (j.payload && j.payload.invoiceId) || null,
+        nextRunAt: j.nextRunAt || null,
+        lockedAt: j.lockedAt || null,
+        lastError: j.lastError || '',
+        createdAt: j.createdAt,
+        completedAt: j.completedAt || null,
+      })),
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      counts: { pending, processing, done, failed },
     });
   })
 );

@@ -3,8 +3,11 @@ const { z } = require('zod');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { validate } = require('../middleware/validate');
-const { pdfLimiter, publicLimiter } = require('../middleware/rateLimit');
+const { pdfLimiter, publicLimiter, moneyLimiter } = require('../middleware/rateLimit');
 const { optionalAuth } = require('../middleware/auth');
+const { idempotency } = require('../middleware/idempotency');
+const { cache } = require('../utils/cache');
+const { isQueryTimeoutError } = require('../utils/dbErrors');
 const pdfService = require('../services/pdf.service');
 const { pricingPayload } = require('../services/plan.service');
 const { paystackConfigured } = require('../services/payment.service');
@@ -35,7 +38,21 @@ const publicPdfSchema = z.object({
 router.get(
   '/pricing',
   asyncHandler(async (req, res) => {
-    res.json(pricingPayload(paystackConfigured()));
+    try {
+      const payload = pricingPayload(paystackConfigured());
+      cache.set('public:pricing', payload, 60 * 1000);
+      res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=300');
+      res.json(payload);
+    } catch (err) {
+      if (isQueryTimeoutError(err)) {
+        const cached = cache.get('public:pricing');
+        if (cached) {
+          res.setHeader('Cache-Control', 'no-store');
+          return res.json({ ...cached, status: 'slow', cached: true });
+        }
+      }
+      throw err;
+    }
   })
 );
 
@@ -53,20 +70,38 @@ async function publicPayloadFor(invoice) {
 router.get(
   '/invoices/:slug',
   asyncHandler(async (req, res) => {
-    const state = await getPublicState(String(req.params.slug || ''));
-    if (state.state === 'not_found') {
-      throw new AppError(404, 'NOT_FOUND', "We couldn't find this invoice. Please check the link and try again.");
+    const slug = String(req.params.slug || '');
+    try {
+      const state = await getPublicState(slug);
+      if (state.state === 'not_found') {
+        throw new AppError(404, 'NOT_FOUND', "We couldn't find this invoice. Please check the link and try again.");
+      }
+      if (state.state === 'gone') {
+        throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
+      }
+      const payload = await publicPayloadFor(state.invoice);
+      cache.set(`public:invoice:${slug}`, payload, 30 * 1000);
+      res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+      res.json(payload);
+    } catch (err) {
+      // Slow DB query → serve the last good payload marked as stale instead of hanging the customer.
+      if (isQueryTimeoutError(err)) {
+        const cached = cache.get(`public:invoice:${slug}`);
+        if (cached) {
+          res.setHeader('Cache-Control', 'no-store');
+          return res.json({ ...cached, status: 'slow', cached: true });
+        }
+      }
+      throw err;
     }
-    if (state.state === 'gone') {
-      throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Please contact the business for a new link.');
-    }
-    res.json(await publicPayloadFor(state.invoice));
   })
 );
 
 /* POST /api/v1/public/invoices/:slug/pay — start a Paystack checkout for the outstanding balance */
 router.post(
   '/invoices/:slug/pay',
+  moneyLimiter,
+  idempotency(),
   asyncHandler(async (req, res) => {
     const result = await onlinePayments.startOnlinePayment(String(req.params.slug || ''));
     res.json(result);

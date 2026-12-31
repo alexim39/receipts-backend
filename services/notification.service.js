@@ -4,7 +4,7 @@
  * on the invoice). Failures are logged and never block the payment / claim flow.
  */
 const User = require('../models/User');
-const { sendMail } = require('../utils/emailService');
+const { enqueue } = require('./job.service');
 const { formatMoney } = require('../utils/money');
 const { clientUrl } = require('../utils/constants');
 const { escapeHtml } = require('../utils/ogMeta');
@@ -111,32 +111,49 @@ function ownerClaimEmailContent(invoice) {
   return { subject, text, html };
 }
 
-/** Email the owner after a payment is credited. Never throws. */
+/**
+ * Queue the "payment received" email for the owner (durable job with retries).
+ * Never throws and never delays the payment response.
+ */
 async function notifyPaymentReceived(invoice, details = {}) {
   try {
     const user = await User.findById(invoice.userId).select('email fullName').lean();
     const to = ownerEmailFor(user, invoice);
     if (!to) return false;
     const content = ownerPaymentEmailContent(invoice, details);
-    await sendMail({ to, subject: content.subject, text: content.text, html: content.html });
+    await enqueue('email.send', {
+      to,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+      tag: 'owner-payment',
+      invoiceId: String(invoice._id),
+    });
     return true;
   } catch (err) {
-    console.error('[notify] payment email failed:', err.message);
+    console.error('[notify] payment email queue failed:', err.message);
     return false;
   }
 }
 
-/** Email the owner when a customer taps “I've sent payment”. Never throws. */
+/** Queue the "customer says they've paid" email for the owner. Never throws. */
 async function notifyPaymentClaimed(invoice) {
   try {
     const user = await User.findById(invoice.userId).select('email fullName').lean();
     const to = ownerEmailFor(user, invoice);
     if (!to) return false;
     const content = ownerClaimEmailContent(invoice);
-    await sendMail({ to, subject: content.subject, text: content.text, html: content.html });
+    await enqueue('email.send', {
+      to,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+      tag: 'owner-claim',
+      invoiceId: String(invoice._id),
+    });
     return true;
   } catch (err) {
-    console.error('[notify] claim email failed:', err.message);
+    console.error('[notify] claim email queue failed:', err.message);
     return false;
   }
 }

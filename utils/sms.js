@@ -14,6 +14,7 @@
  */
 const { isProd } = require('./constants');
 const { maskPhone, normalizePhone } = require('./phone');
+const { CircuitOpenError, smsBreaker } = require('./circuitBreaker');
 
 const BULKSMS_PROD_URL = 'https://www.bulksmsnigeria.com/api/v2/sms';
 const BULKSMS_SANDBOX_URL = 'https://www.bulksmsnigeria.com/api/sandbox/v2/sms';
@@ -81,68 +82,91 @@ function sameRecipient(a, b) {
 }
 
 async function postBulkSms(digits, text, gateway) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs());
-  let response;
-  let rawText = '';
   try {
-    response = await fetch(smsEndpoint(), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiToken()}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    return await smsBreaker.exec(
+      async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs());
+        let response;
+        let rawText = '';
+        try {
+          response = await fetch(smsEndpoint(), {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiToken()}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              from: senderId(),
+              to: digits,
+              body: String(text || ''),
+              gateway,
+              unicode: false,
+            }),
+            signal: controller.signal,
+          });
+          rawText = await response.text();
+        } catch (err) {
+          const aborted = err && (err.name === 'AbortError' || /aborted/i.test(String(err.message || '')));
+          throw new SmsError(aborted ? 'SMS provider timed out' : 'SMS provider unreachable', {
+            code: aborted ? 'SMS_TIMEOUT' : 'SMS_NETWORK',
+            gateway,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+
+        let json = null;
+        try {
+          json = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          json = null;
+        }
+
+        if (response.ok && json && json.status === 'success') {
+          const data = json.data || {};
+          const skippedRaw = json.skipped_recipients || data.skipped_recipients || [];
+          return {
+            provider: 'bulksms',
+            dev: false,
+            messageId: data.message_id || '',
+            cost: typeof data.cost === 'number' ? data.cost : null,
+            gatewayUsed: data.gateway_used || gateway,
+            requestedGateway: data.requested_gateway || gateway,
+            routeNotice: json.route_notice || data.route_notice || '',
+            skipped: Array.isArray(skippedRaw) ? skippedRaw : [],
+          };
+        }
+
+        const providerCode = (json && (json.code || (json.error && json.error.code))) || '';
+        const providerMessage = (json && (json.message || (json.error && json.error.message))) || '';
+        throw new SmsError(providerMessage || `SMS provider responded with HTTP ${response.status}`, {
+          code: 'SMS_PROVIDER_ERROR',
+          httpStatus: response.status,
+          providerCode,
+          gateway,
+        });
       },
-      body: JSON.stringify({
-        from: senderId(),
-        to: digits,
-        body: String(text || ''),
-        gateway,
-        unicode: false,
-      }),
-      signal: controller.signal,
-    });
-    rawText = await response.text();
+      {
+        // Only provider outages count; validation/route errors mean the provider is reachable.
+        shouldCount: (err) =>
+          !(err instanceof SmsError) ||
+          err.code === 'SMS_TIMEOUT' ||
+          err.code === 'SMS_NETWORK' ||
+          err.httpStatus === 401 ||
+          err.httpStatus === 403 ||
+          err.httpStatus === 429 ||
+          err.httpStatus >= 500,
+      }
+    );
   } catch (err) {
-    const aborted = err && (err.name === 'AbortError' || /aborted/i.test(String(err.message || '')));
-    throw new SmsError(aborted ? 'SMS provider timed out' : 'SMS provider unreachable', {
-      code: aborted ? 'SMS_TIMEOUT' : 'SMS_NETWORK',
-      gateway,
-    });
-  } finally {
-    clearTimeout(timer);
+    if (err instanceof CircuitOpenError) {
+      console.warn('[sms] circuit breaker open — skipping provider call');
+      throw new SmsError('SMS provider is temporarily unavailable', { code: 'SMS_PROVIDER_DOWN', gateway });
+    }
+    throw err;
   }
-
-  let json = null;
-  try {
-    json = rawText ? JSON.parse(rawText) : null;
-  } catch {
-    json = null;
-  }
-
-  if (response.ok && json && json.status === 'success') {
-    const data = json.data || {};
-    const skippedRaw = json.skipped_recipients || data.skipped_recipients || [];
-    return {
-      provider: 'bulksms',
-      dev: false,
-      messageId: data.message_id || '',
-      cost: typeof data.cost === 'number' ? data.cost : null,
-      gatewayUsed: data.gateway_used || gateway,
-      requestedGateway: data.requested_gateway || gateway,
-      routeNotice: json.route_notice || data.route_notice || '',
-      skipped: Array.isArray(skippedRaw) ? skippedRaw : [],
-    };
-  }
-
-  const providerCode = (json && (json.code || (json.error && json.error.code))) || '';
-  const providerMessage = (json && (json.message || (json.error && json.error.message))) || '';
-  throw new SmsError(providerMessage || `SMS provider responded with HTTP ${response.status}`, {
-    code: 'SMS_PROVIDER_ERROR',
-    httpStatus: response.status,
-    providerCode,
-    gateway,
-  });
 }
 
 /**

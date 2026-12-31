@@ -25,6 +25,14 @@ function hashOtp(code) {
   return crypto.createHmac('sha256', otpSecret()).update(String(code)).digest('hex');
 }
 
+/** Constant-time comparison so OTP verification does not leak the hash through response timing. */
+function hashesEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
 function otpMessage(code) {
   return `${code} is your Receipts.online verification code. It expires in ${OTP_TTL_MINUTES} minutes.`;
 }
@@ -106,7 +114,14 @@ async function issueOtp(user, purpose, opts = {}) {
   const devOtp = () => (!isProd() ? code : undefined);
 
   if (requestedChannel === 'email') {
-    await deliverOtpEmail(user, code, purpose);
+    try {
+      await deliverOtpEmail(user, code, purpose);
+    } catch (err) {
+      console.error(`[otp] email delivery failed (${err.message})`);
+      throw new AppError(502, 'EMAIL_DELIVERY_FAILED', "We couldn't send your code by email right now. Please try again or choose SMS.", {
+        fix: 'Try again in a moment, or request the code by SMS instead.',
+      });
+    }
     return { phone: user.phone, channel: 'email', devOtp: devOtp() };
   }
 
@@ -142,7 +157,7 @@ async function verifyOtp(user, code, purpose) {
   if (user.otpExpiresAt.getTime() < Date.now()) {
     throw new AppError(400, 'OTP_EXPIRED', 'That code has expired. Please request a new code.');
   }
-  if (hashOtp(String(code || '').trim()) !== user.otpHash) {
+  if (!hashesEqual(hashOtp(String(code || '').trim()), user.otpHash)) {
     user.otpAttempts = (user.otpAttempts || 0) + 1;
     await user.save();
     throw new AppError(400, 'OTP_INVALID', 'That code is not correct. Please check and try again.');

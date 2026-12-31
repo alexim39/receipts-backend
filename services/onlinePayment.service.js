@@ -27,8 +27,9 @@ const { summarizePayments } = require('../utils/money');
 const { nextNumber } = require('../utils/counter');
 const { paystackCallbackBaseUrl } = require('../utils/constants');
 const { resolveEntitlements } = require('./entitlements');
+const { logAudit } = require('../utils/audit');
 const paystack = require('./paystack.service');
-const { getPublicState } = require('./invoice.service');
+const { getPublicState, plainPayments } = require('./invoice.service');
 
 const SUPPORTED_CURRENCY = 'NGN';
 
@@ -272,6 +273,17 @@ async function connectPaymentAccount(user, { bankCode, accountNumber, bankName }
     business.onlinePaymentsEnabled = true;
     await business.save();
   }
+  await logAudit({
+    actor: user,
+    action: existing ? 'payout_account.update' : 'payout_account.connect',
+    entityType: 'PaymentAccount',
+    entityId: saved._id,
+    businessId: business._id,
+    ownerUserId: user._id,
+    before: existing ? { subaccountCode: existing.subaccountCode || '', status: existing.status || '' } : null,
+    after: { subaccountCode, status: 'active', bankName: data.bankName, accountNumberLast4: number.slice(-4) },
+    meta: { provider: 'paystack', feeBps: ent.features.onlineFeeBps },
+  });
   return ownerViewPaymentAccount(saved);
 }
 
@@ -289,6 +301,17 @@ async function disconnectPaymentAccount(user) {
       console.warn(`[online-payment] could not deactivate subaccount ${account.subaccountCode}: ${err.message}`);
     }
   }
+  await logAudit({
+    actor: user,
+    action: 'payout_account.disconnect',
+    entityType: 'PaymentAccount',
+    entityId: account._id,
+    businessId: business._id,
+    ownerUserId: user._id,
+    before: { status: 'active', subaccountCode: account.subaccountCode || '' },
+    after: { status: 'disabled' },
+    meta: { provider: 'paystack' },
+  });
   return ownerViewPaymentAccount(account);
 }
 
@@ -372,7 +395,7 @@ async function startOnlinePaymentForInvoice(inv, options = {}) {
   }
 
   const amountMinor = inv.balanceDueMinor;
-  const feeBps = ctx.ent ? ctx.ent.features.onlineFeeBps : 150;
+  const feeBps = ctx.ent ? ctx.ent.features.onlineFeeBps : 125;
   const feeMinor = platformFeeMinor(amountMinor, feeBps);
   const reference = `roip_${String(inv._id).slice(-8)}_${Date.now().toString(36)}_${crypto.randomBytes(5).toString('hex')}`;
   const email =
@@ -430,6 +453,11 @@ async function startOnlinePaymentForInvoice(inv, options = {}) {
     amountMinor,
     feeBps,
     currency: SUPPORTED_CURRENCY,
+    next_steps: {
+      action: 'redirect_to_paystack',
+      authorization_url: data.authorization_url,
+      reference: data.reference || reference,
+    },
   };
 }
 
@@ -464,117 +492,176 @@ function validatePaymentTx(tx) {
  * Credit a verified Paystack transaction to its invoice: supports partial payments,
  * converts to a RECEIPT when fully paid, and is strictly idempotent per provider reference.
  */
-async function applyOnlineCredit(inv, { reference, amountPaidMinor, providerEventId, platformFeeMinor }) {
+async function applyOnlineCredit(invInput, { reference, amountPaidMinor, providerEventId, platformFeeMinor }) {
   const ref = String(reference || '').trim();
   if (!ref) throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'Missing payment reference.');
   if (!Number.isInteger(amountPaidMinor) || amountPaidMinor <= 0) {
     throw new AppError(400, 'PAYMENT_NOT_SUCCESSFUL', 'Invalid payment amount.');
   }
+  const invoiceId = invInput && invInput._id ? invInput._id : invInput;
 
-  // Already credited to this invoice (verify call + webhook, or a retried request).
-  const existing = (inv.payments || []).find((p) => p.type === 'payment' && p.providerReference === ref);
-  if (existing) return { invoice: inv, replayed: true, creditMinor: existing.amountMinor, alreadyPaid: false };
+  // Compare-and-swap retry loop: concurrent verify/webhook calls for the same invoice (even with
+  // different references) serialize on the invoice __v, so partial payments are never lost.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const inv = await Invoice.findById(invoiceId);
+    if (!inv) throw new AppError(404, 'NOT_FOUND', "We couldn't find the invoice for this payment.");
 
-  // This reference was already credited to some other invoice — never double-credit.
-  const elsewhere = await Invoice.findOne({ 'payments.providerReference': ref }).select('_id').lean();
-  if (elsewhere) {
-    const fresh = await Invoice.findById(inv._id);
-    return { invoice: fresh || inv, replayed: true, creditMinor: 0, alreadyPaid: !fresh || fresh.balanceDueMinor <= 0 };
-  }
-
-  const balance = inv.balanceDueMinor || 0;
-  if (balance <= 0) {
-    console.warn(
-      `[online-payment] payment received for already-paid invoice ${inv.invoiceNumber || inv._id} ref=${ref} amount=${amountPaidMinor} — flagged for manual review/refund`
-    );
-    await flagPayment({
-      kind: 'overpayment',
-      reference: ref,
-      invoiceId: inv._id,
-      invoiceNumber: inv.invoiceNumber || '',
-      businessId: inv.businessId,
-      userId: inv.userId,
-      customerName: (inv.customer && inv.customer.name) || '',
-      amountMinor: amountPaidMinor,
-      currency: (inv.businessSnapshot && inv.businessSnapshot.currencyCode) || 'NGN',
-      details: { reason: 'invoice_already_paid', invoiceStatus: inv.status, invoiceNumber: inv.invoiceNumber || '' },
-    });
-    return { invoice: inv, replayed: false, creditMinor: 0, alreadyPaid: true, extraMinor: amountPaidMinor };
-  }
-
-  const creditMinor = Math.min(amountPaidMinor, balance);
-  const extraMinor = Math.max(0, amountPaidMinor - balance);
-  const feeMinor =
-    Number.isInteger(platformFeeMinor) && platformFeeMinor >= 0 ? Math.min(platformFeeMinor, creditMinor) : undefined;
-
-  inv.payments.push({
-    amountMinor: creditMinor,
-    type: 'payment',
-    method: 'online',
-    reference: ref.slice(0, 120),
-    provider: 'paystack',
-    providerReference: ref,
-    ...(providerEventId ? { providerEventId: String(providerEventId) } : {}),
-    ...(feeMinor !== undefined ? { platformFeeMinor: feeMinor } : {}),
-  });
-
-  const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
-  inv.amountPaidMinor = summary.amountPaidMinor;
-  inv.balanceDueMinor = summary.balanceDueMinor;
-  inv.status = summary.status;
-  inv.lastPaymentMethod = 'online';
-  if (inv.status === 'PAID' && inv.documentType === 'INVOICE') {
-    inv.documentType = 'RECEIPT';
-    inv.receiptNumber = await nextNumber(inv.businessId, 'RCT');
-  }
-
-  try {
-    await inv.save();
-  } catch (err) {
-    if (err && err.code === 11000) {
-      // Concurrent verify/webhook for the same reference: the other request already credited it.
-      const creditedInvoice = await Invoice.findOne({ 'payments.providerReference': ref });
-      if (creditedInvoice) {
-        return {
-          invoice: creditedInvoice,
-          replayed: true,
-          creditMinor: 0,
-          alreadyPaid: creditedInvoice.status === 'PAID',
-        };
-      }
+    // Already credited to this invoice (verify call + webhook, or a retried request).
+    const existing = (inv.payments || []).find((p) => p.type === 'payment' && p.providerReference === ref);
+    if (existing) {
+      return { invoice: inv, replayed: true, creditMinor: existing.amountMinor, alreadyPaid: inv.status === 'PAID' };
     }
-    throw err;
-  }
 
-  if (extraMinor > 0) {
-    console.warn(
-      `[online-payment] overpayment on ${inv.invoiceNumber}: paid=${amountPaidMinor} credited=${creditMinor} extra=${extraMinor} ref=${ref} — review/refund`
-    );
-    await flagPayment({
-      kind: 'overpayment',
-      reference: ref,
-      invoiceId: inv._id,
-      invoiceNumber: inv.invoiceNumber || '',
-      businessId: inv.businessId,
-      userId: inv.userId,
-      customerName: (inv.customer && inv.customer.name) || '',
-      amountMinor: extraMinor,
-      currency: (inv.businessSnapshot && inv.businessSnapshot.currencyCode) || 'NGN',
-      details: { reason: 'partial_overpayment', paidMinor: amountPaidMinor, creditedMinor: creditMinor, extraMinor, invoiceNumber: inv.invoiceNumber || '' },
-    });
-  }
+    // This reference was already credited to some other invoice — never double-credit.
+    const elsewhere = await Invoice.findOne({ 'payments.providerReference': ref }).select('_id').lean();
+    if (elsewhere) {
+      return { invoice: inv, replayed: true, creditMinor: 0, alreadyPaid: (inv.balanceDueMinor || 0) <= 0 };
+    }
 
-  // Tell the business owner money arrived (best-effort; never blocks settlement).
-  notifications
-    .notifyPaymentReceived(inv, {
-      amountMinor: creditMinor,
-      method: 'online',
-      reference: ref,
+    const balance = inv.balanceDueMinor || 0;
+    if (balance <= 0) {
+      console.warn(
+        `[online-payment] payment received for already-paid invoice ${inv.invoiceNumber || inv._id} ref=${ref} amount=${amountPaidMinor} — flagged for manual review/refund`
+      );
+      await flagPayment({
+        kind: 'overpayment',
+        reference: ref,
+        invoiceId: inv._id,
+        invoiceNumber: inv.invoiceNumber || '',
+        businessId: inv.businessId,
+        userId: inv.userId,
+        customerName: (inv.customer && inv.customer.name) || '',
+        amountMinor: amountPaidMinor,
+        currency: (inv.businessSnapshot && inv.businessSnapshot.currencyCode) || 'NGN',
+        details: { reason: 'invoice_already_paid', invoiceStatus: inv.status, invoiceNumber: inv.invoiceNumber || '' },
+      });
+      return { invoice: inv, replayed: false, creditMinor: 0, alreadyPaid: true, extraMinor: amountPaidMinor };
+    }
+
+    const creditMinor = Math.min(amountPaidMinor, balance);
+    const extraMinor = Math.max(0, amountPaidMinor - balance);
+    const feeMinor =
+      Number.isInteger(platformFeeMinor) && platformFeeMinor >= 0 ? Math.min(platformFeeMinor, creditMinor) : undefined;
+    const before = {
+      amountPaidMinor: inv.amountPaidMinor,
+      balanceDueMinor: inv.balanceDueMinor,
       status: inv.status,
-    })
-    .catch(() => {});
+      documentType: inv.documentType,
+    };
 
-  return { invoice: inv, replayed: false, creditMinor, alreadyPaid: false, ...(extraMinor > 0 ? { extraMinor } : {}) };
+    inv.payments.push({
+      amountMinor: creditMinor,
+      type: 'payment',
+      method: 'online',
+      reference: ref.slice(0, 120),
+      provider: 'paystack',
+      providerReference: ref,
+      ...(providerEventId ? { providerEventId: String(providerEventId) } : {}),
+      ...(feeMinor !== undefined ? { platformFeeMinor: feeMinor } : {}),
+    });
+
+    const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
+    inv.amountPaidMinor = summary.amountPaidMinor;
+    inv.balanceDueMinor = summary.balanceDueMinor;
+    inv.status = summary.status;
+    inv.lastPaymentMethod = 'online';
+    if (inv.status === 'PAID' && inv.documentType === 'INVOICE') {
+      inv.documentType = 'RECEIPT';
+      inv.receiptNumber = await nextNumber(inv.businessId, 'RCT');
+    }
+
+    let updated;
+    try {
+      updated = await Invoice.findOneAndUpdate(
+        { _id: inv._id, __v: inv.__v || 0 },
+        {
+          $set: {
+            payments: plainPayments(inv),
+            amountPaidMinor: inv.amountPaidMinor,
+            balanceDueMinor: inv.balanceDueMinor,
+            status: inv.status,
+            lastPaymentMethod: inv.lastPaymentMethod,
+            documentType: inv.documentType,
+            receiptNumber: inv.receiptNumber || null,
+          },
+          $inc: { __v: 1 },
+        },
+        { new: true }
+      );
+    } catch (err) {
+      if (err && err.code === 11000) {
+        // Concurrent verify/webhook for the same reference: the other request already credited it.
+        const creditedInvoice = await Invoice.findOne({ 'payments.providerReference': ref });
+        if (creditedInvoice) {
+          return {
+            invoice: creditedInvoice,
+            replayed: true,
+            creditMinor: 0,
+            alreadyPaid: creditedInvoice.status === 'PAID',
+          };
+        }
+      }
+      throw err;
+    }
+    if (!updated) continue; // another credit/payment changed the invoice — reread and re-evaluate
+
+    if (extraMinor > 0) {
+      console.warn(
+        `[online-payment] overpayment on ${updated.invoiceNumber}: paid=${amountPaidMinor} credited=${creditMinor} extra=${extraMinor} ref=${ref} — review/refund`
+      );
+      await flagPayment({
+        kind: 'overpayment',
+        reference: ref,
+        invoiceId: updated._id,
+        invoiceNumber: updated.invoiceNumber || '',
+        businessId: updated.businessId,
+        userId: updated.userId,
+        customerName: (updated.customer && updated.customer.name) || '',
+        amountMinor: extraMinor,
+        currency: (updated.businessSnapshot && updated.businessSnapshot.currencyCode) || 'NGN',
+        details: { reason: 'partial_overpayment', paidMinor: amountPaidMinor, creditedMinor: creditMinor, extraMinor, invoiceNumber: updated.invoiceNumber || '' },
+      });
+    }
+
+    // Tell the business owner money arrived (durable queue; never blocks settlement).
+    notifications
+      .notifyPaymentReceived(updated, {
+        amountMinor: creditMinor,
+        method: 'online',
+        reference: ref,
+        status: updated.status,
+      })
+      .catch(() => {});
+
+    await logAudit({
+      actorType: 'system',
+      actorName: 'paystack-verify',
+      action: 'payment.online_credit',
+      entityType: 'Invoice',
+      entityId: updated._id,
+      invoiceId: updated._id,
+      invoiceNumber: updated.invoiceNumber,
+      businessId: updated.businessId,
+      ownerUserId: updated.userId,
+      amountMinor: creditMinor,
+      currencyCode: (updated.businessSnapshot && updated.businessSnapshot.currencyCode) || 'NGN',
+      before,
+      after: {
+        amountPaidMinor: updated.amountPaidMinor,
+        balanceDueMinor: updated.balanceDueMinor,
+        status: updated.status,
+        documentType: updated.documentType,
+        receiptNumber: updated.receiptNumber || null,
+      },
+      meta: { reference: ref, providerEventId: providerEventId || '', extraMinor, platformFeeMinor: feeMinor ?? null },
+    });
+
+    return { invoice: updated, replayed: false, creditMinor, alreadyPaid: false, ...(extraMinor > 0 ? { extraMinor } : {}) };
+  }
+  throw new AppError(409, 'CONFLICT', 'This invoice was updated by another request at the same time.', {
+    fix: 'Retry in a moment.',
+    meta: { retry_after: 1 },
+  });
 }
 
 /** Validate + credit a Paystack transaction object (from verify API or a signed webhook). */
@@ -660,38 +747,91 @@ async function verifyPublicPayment(slug, reference) {
 async function reverseOnlinePaymentByReference(reference, reason = 'Refund') {
   const ref = String(reference || '').trim();
   if (!ref) return null;
-  const inv = await Invoice.findOne({ 'payments.providerReference': ref });
-  if (!inv) return null;
-  const payment = (inv.payments || []).find((p) => p.type === 'payment' && p.providerReference === ref);
-  if (!payment) return null;
-  const already = inv.payments.some(
-    (p) => p.type === 'reversal' && p.reversalOf && String(p.reversalOf) === String(payment._id)
-  );
-  if (already) return inv;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const inv = await Invoice.findOne({ 'payments.providerReference': ref });
+    if (!inv) return null;
+    const payment = (inv.payments || []).find((p) => p.type === 'payment' && p.providerReference === ref);
+    if (!payment) return null;
+    const already = inv.payments.some(
+      (p) => p.type === 'reversal' && p.reversalOf && String(p.reversalOf) === String(payment._id)
+    );
+    if (already) return inv;
 
-  inv.payments.push({
-    amountMinor: payment.amountMinor,
-    type: 'reversal',
-    method: 'online',
-    reversalOf: payment._id,
-    reference: String(reason || 'Refund').slice(0, 120),
-  });
-  const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
-  inv.amountPaidMinor = summary.amountPaidMinor;
-  inv.balanceDueMinor = summary.balanceDueMinor;
-  inv.status = summary.status;
-  const reversedIds = new Set(
-    inv.payments.filter((p) => p.type === 'reversal' && p.reversalOf).map((p) => String(p.reversalOf))
-  );
-  const active = inv.payments.filter((p) => p.type === 'payment' && !reversedIds.has(String(p._id)));
-  inv.lastPaymentMethod = active.length ? active[active.length - 1].method || '' : '';
-  if (inv.status !== 'PAID' && inv.documentType === 'RECEIPT') {
-    inv.documentType = 'INVOICE';
-    inv.receiptNumber = undefined;
+    const before = {
+      amountPaidMinor: inv.amountPaidMinor,
+      balanceDueMinor: inv.balanceDueMinor,
+      status: inv.status,
+      documentType: inv.documentType,
+    };
+
+    inv.payments.push({
+      amountMinor: payment.amountMinor,
+      type: 'reversal',
+      method: 'online',
+      reversalOf: payment._id,
+      reference: String(reason || 'Refund').slice(0, 120),
+    });
+    const summary = summarizePayments(inv.grandTotalMinor, inv.payments);
+    inv.amountPaidMinor = summary.amountPaidMinor;
+    inv.balanceDueMinor = summary.balanceDueMinor;
+    inv.status = summary.status;
+    const reversedIds = new Set(
+      inv.payments.filter((p) => p.type === 'reversal' && p.reversalOf).map((p) => String(p.reversalOf))
+    );
+    const active = inv.payments.filter((p) => p.type === 'payment' && !reversedIds.has(String(p._id)));
+    inv.lastPaymentMethod = active.length ? active[active.length - 1].method || '' : '';
+    if (inv.status !== 'PAID' && inv.documentType === 'RECEIPT') {
+      inv.documentType = 'INVOICE';
+      inv.receiptNumber = undefined;
+    }
+
+    const updated = await Invoice.findOneAndUpdate(
+      { _id: inv._id, __v: inv.__v || 0 },
+      {
+        $set: {
+          payments: plainPayments(inv),
+          amountPaidMinor: inv.amountPaidMinor,
+          balanceDueMinor: inv.balanceDueMinor,
+          status: inv.status,
+          lastPaymentMethod: inv.lastPaymentMethod,
+          documentType: inv.documentType,
+          receiptNumber: inv.receiptNumber || null,
+        },
+        $inc: { __v: 1 },
+      },
+      { new: true }
+    );
+    if (!updated) continue;
+
+    console.warn(`[online-payment] reversed ref=${ref} on ${updated.invoiceNumber} (${reason})`);
+    await logAudit({
+      actorType: 'system',
+      actorName: 'paystack-webhook',
+      action: 'payment.online_reversal',
+      entityType: 'Invoice',
+      entityId: updated._id,
+      invoiceId: updated._id,
+      invoiceNumber: updated.invoiceNumber,
+      businessId: updated.businessId,
+      ownerUserId: updated.userId,
+      amountMinor: payment.amountMinor,
+      currencyCode: (updated.businessSnapshot && updated.businessSnapshot.currencyCode) || 'NGN',
+      before,
+      after: {
+        amountPaidMinor: updated.amountPaidMinor,
+        balanceDueMinor: updated.balanceDueMinor,
+        status: updated.status,
+        documentType: updated.documentType,
+        receiptNumber: updated.receiptNumber || null,
+      },
+      meta: { reference: ref, reason: String(reason || 'Refund') },
+    });
+    return updated;
   }
-  await inv.save();
-  console.warn(`[online-payment] reversed ref=${ref} on ${inv.invoiceNumber} (${reason})`);
-  return inv;
+  throw new AppError(409, 'CONFLICT', 'This invoice was updated by another request at the same time.', {
+    fix: 'Retry in a moment.',
+    meta: { retry_after: 1 },
+  });
 }
 
 module.exports = {

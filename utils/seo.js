@@ -276,7 +276,7 @@ function llmsTxt(distDir, options = {}) {
     '- Invoice features: itemised lines, fixed discount, 7.5% VAT, amount in words, partial payments, automatic conversion from invoice to receipt when fully paid',
     `- Free monthly allowance: ${PLAN_DEFS.free.monthlyInvoiceLimit} invoices or receipts`,
     `- Pro features: ${proFeatures.join('; ')}`,
-    '- Online payment platform fee: 1.5% (Free), 1.25% (Starter), 1% (Pro), 0.75% (Business); Paystack fees come out of the merchant share',
+    '- Online payment platform fee: 1.25% (Free), 1% (Starter), 0.75% (Pro), 0.55% (Business); Paystack fees come out of the merchant share',
     '',
     '## Pricing (Naira, NGN)',
     '',

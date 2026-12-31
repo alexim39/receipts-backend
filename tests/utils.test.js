@@ -510,8 +510,10 @@ describe('Plan entitlements, tiers & trial', () => {
       csvExport: false,
       premiumTemplates: false,
       businessTemplates: false,
+      onlineFeeBps: 100,
     });
     expect(starter.limits.reminderSmsPerMonth).toBe(30);
+    expect(entitlements.resolveEntitlements({ plan: 'free' }, now).features.onlineFeeBps).toBe(125);
     expect(entitlements.publicTier('starter').features.some((f) => /custom logo, stamp or signature/i.test(f))).toBe(true);
 
     const pro = entitlements.resolveEntitlements({ plan: 'pro', planRenewsAt: future }, now);
@@ -521,7 +523,7 @@ describe('Plan entitlements, tiers & trial', () => {
       customBranding: true,
       hideFooter: true,
       csvExport: false,
-      onlineFeeBps: 100,
+      onlineFeeBps: 75,
       premiumTemplates: true,
       businessTemplates: false,
     });
@@ -532,7 +534,7 @@ describe('Plan entitlements, tiers & trial', () => {
       customBranding: true,
       hideFooter: true,
       csvExport: true,
-      onlineFeeBps: 75,
+      onlineFeeBps: 55,
       premiumTemplates: true,
       businessTemplates: true,
     });
