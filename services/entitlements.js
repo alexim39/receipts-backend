@@ -56,6 +56,7 @@ const PRO_FEATURES = [
 
 const BUSINESS_FEATURES = [
   'All Pro features',
+  'Staff logins & multiple locations (up to 5 staff, 3 locations)',
   'All 10 receipt designs incl. exclusive Heritage Booklet & Noir Prestige',
   'CSV export of invoices & payments',
   'Higher reminder SMS allowance (300 a month)',
@@ -81,6 +82,8 @@ const PLAN_DEFS = {
       prioritySupport: false,
       premiumTemplates: false,
       businessTemplates: false,
+      /** Staff accounts & locations: Business plan, plus the 14-day Pro trial (resolved below). */
+      teamManagement: false,
       onlinePayments: true,
       onlineFeeBps: 125,
       reminderSmsPerMonth: 0,
@@ -103,6 +106,7 @@ const PLAN_DEFS = {
       prioritySupport: false,
       premiumTemplates: false,
       businessTemplates: false,
+      teamManagement: false,
       onlinePayments: true,
       onlineFeeBps: 100,
       reminderSmsPerMonth: 30,
@@ -125,6 +129,7 @@ const PLAN_DEFS = {
       prioritySupport: true,
       premiumTemplates: true,
       businessTemplates: false,
+      teamManagement: false,
       onlinePayments: true,
       onlineFeeBps: 75,
       reminderSmsPerMonth: 100,
@@ -147,6 +152,7 @@ const PLAN_DEFS = {
       prioritySupport: true,
       premiumTemplates: true,
       businessTemplates: true,
+      teamManagement: true,
       onlinePayments: true,
       onlineFeeBps: 55,
       reminderSmsPerMonth: 300,
@@ -241,7 +247,9 @@ function resolveEntitlements(user, now = new Date()) {
         ? Math.min(def.entitlements.reminderSmsPerMonth || TRIAL_SMS_FAIR_USE, TRIAL_SMS_FAIR_USE)
         : def.entitlements.reminderSmsPerMonth,
     },
-    features: { ...def.entitlements },
+    // The 14-day Pro trial also unlocks Team & locations (staff accounts + branches).
+    // Paid Pro/Starter/Free do not: team access is a Business-plan feature (or an active trial).
+    features: { ...def.entitlements, ...(trialActive ? { teamManagement: true } : {}) },
     trial: {
       enabled: true,
       days: TRIAL_DAYS,

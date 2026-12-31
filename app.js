@@ -16,7 +16,7 @@ const { AppError } = require('./utils/AppError');
 const { asyncHandler } = require('./utils/asyncHandler');
 const { notFound, errorHandler } = require('./middleware/error');
 const { generalLimiter, authLimiter, publicLimiter } = require('./middleware/rateLimit');
-const { requireAuth } = require('./middleware/auth');
+const { requireAuth, requireOwner } = require('./middleware/auth');
 const { clientUrl } = require('./utils/constants');
 const { getPublicState } = require('./services/invoice.service');
 const { buildInvoiceOgMeta, injectOgIntoHtml, escapeHtml } = require('./utils/ogMeta');
@@ -36,6 +36,7 @@ const publicRoutes = require('./routes/public.routes');
 const paymentsRoutes = require('./routes/payments.routes');
 const adminRoutes = require('./routes/admin.routes');
 const printRoutes = require('./routes/print.routes');
+const teamRoutes = require('./routes/team.routes');
 
 /**
  * Admin console (Angular 21 app in <repo>/admin) is built to admin/dist/admin/browser and served at /admin.
@@ -319,9 +320,10 @@ function createApp() {
   api.get('/health', healthHandler);
   api.use('/auth', authLimiter, authRoutes);
   api.use('/users', requireAuth, usersRoutes);
-  api.use('/buyer', requireAuth, buyerRoutes);
+  api.use('/buyer', requireAuth, requireOwner, buyerRoutes);
   api.use('/business', requireAuth, businessRoutes);
   api.use('/invoices', requireAuth, invoiceRoutes);
+  api.use('/team', requireAuth, teamRoutes);
   api.use('/public', publicLimiter, publicRoutes);
   api.use('/print', publicLimiter, printRoutes);
   api.use('/payments', paymentsRoutes);
@@ -420,7 +422,8 @@ function createApp() {
     //  - Unknown paths return a real HTTP 404 (with the SPA shell so Angular can show "Page not found").
     const distRoot = path.resolve(distDir);
     const csrPath = path.join(distRoot, fs.existsSync(path.join(distRoot, 'index.csr.html')) ? 'index.csr.html' : 'index.html');
-    const APP_ROUTE_RE = /^\/(?:auth|upgrade|dashboard|receipts|receipts\/[^/]+|settings\/(?:mirror|account)|invoices\/new|invoices\/[^/]+\/edit|print\/invoice)$/;
+    const APP_ROUTE_RE =
+      /^\/(?:auth|upgrade|dashboard|staff|change-password|receipts|receipts\/[^/]+|settings\/(?:mirror|account|team)|invoices\/new|invoices\/[^/]+\/edit|print\/invoice)$/;
     app.get(/^\/(?!api\/|uploads\/|v\/|admin|robots\.txt|sitemap\.xml|llms|og\/|og-default\.png|assets\/).*/, (req, res, next) => {
       if (req.method !== 'GET') return next();
       let clean;

@@ -64,6 +64,16 @@ const savedCustomerSchema = new mongoose.Schema(
   { _id: false }
 );
 
+/** A physical office/shop branch where receipts can be issued (Business plan & trial). */
+const locationSchema = new mongoose.Schema(
+  {
+    name: { type: String, required: true, trim: true, maxlength: 80 },
+    address: { type: String, trim: true, default: '', maxlength: 300 },
+    phone: { type: String, trim: true, default: '', maxlength: 30 },
+  },
+  { timestamps: true }
+);
+
 const businessProfileSchema = new mongoose.Schema(
   {
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
@@ -99,6 +109,8 @@ const businessProfileSchema = new mongoose.Schema(
     automatedReminders: { type: Boolean, default: false },
     /** Whether public invoice links show a "Pay online" button when a payout account is connected. */
     onlinePaymentsEnabled: { type: Boolean, default: true },
+    /** Branches/offices for staff-issued receipts (Business plan & active 14-day trial; max 3). */
+    locations: { type: [locationSchema], default: [] },
     /** Soft-delete marker (account deletion anonymizes the profile but keeps the row). */
     deletedAt: { type: Date, default: null },
   },

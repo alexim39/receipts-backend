@@ -1,6 +1,7 @@
 const express = require('express');
 const { z } = require('zod');
 const { validate } = require('../middleware/validate');
+const { requireOwner } = require('../middleware/auth');
 const { requireInvoiceQuota } = require('../middleware/planLimit');
 const { emailLimiter, pdfLimiter, invoiceLimiter, moneyLimiter } = require('../middleware/rateLimit');
 const { idempotency } = require('../middleware/idempotency');
@@ -14,7 +15,7 @@ const { emailContent, publicLink } = require('../services/share.service');
 const { canUse } = require('../services/entitlements');
 const Invoice = require('../models/Invoice');
 const {
-  findOwnedInvoice,
+  findAccessibleInvoice,
   upsertDraft,
   getDraft,
   deleteDraft,
@@ -71,10 +72,19 @@ const customerSchema = z.object({
   address: z.string().trim().max(300).optional().default(''),
 });
 
+const locationIdField = z
+  .preprocess(
+    (value) => (value === '' || value === null || value === undefined ? null : value),
+    z.string().regex(/^[a-f0-9]{24}$/i, 'Choose a valid location').nullable()
+  )
+  .optional();
+
 const invoiceSchema = z.object({
   draftKey: z.string().trim().max(80).optional(),
   clientRequestId: z.string().trim().max(80).optional(),
   documentType: z.enum(['INVOICE', 'RECEIPT']).optional().default('INVOICE'),
+  /** Branch/location the receipt is issued from (required for staff, optional for owners). */
+  locationId: locationIdField,
   customer: customerSchema,
   issueDate: dateOnlyOptional,
   dueDate: dateOnlyOptional,
@@ -101,6 +111,9 @@ const listQuerySchema = z.object({
   q: z.string().max(80).optional(),
   sort: z.enum(['newest', 'due']).optional(),
   trash: z.enum(['0', '1', 'true', 'false']).optional(),
+  /** Owner/team filters: branch id, and staff user id or 'me'. */
+  locationId: z.string().max(40).optional(),
+  issuedBy: z.string().max(40).optional(),
 });
 
 const statsQuerySchema = z.object({ month: z.string().regex(/^\d{4}-\d{2}$/).optional() });
@@ -161,9 +174,10 @@ router.get(
   })
 );
 
-/* GET /api/v1/invoices/export.csv — Business plan CSV export of invoices/payments */
+/* GET /api/v1/invoices/export.csv — Business plan CSV export of invoices/payments (owner only) */
 router.get(
   '/export.csv',
+  requireOwner,
   asyncHandler(async (req, res) => {
     if (!canUse(req.user, 'csvExport')) {
       throw new AppError(403, 'PRO_FEATURE', 'CSV export is a Business plan feature. Upgrade to Business to export your invoices.', {
@@ -199,6 +213,9 @@ router.get(
       'Payments',
       'Public Link',
       'Finalized At',
+      'Location',
+      'Issued By',
+      'Issued By Role',
     ];
     const rows = [header.map(cell).join(',')];
     for (const inv of invoices) {
@@ -229,6 +246,9 @@ router.get(
           payments,
           inv.publicSlug && !inv.shareRevoked ? publicLink(inv) : '',
           inv.finalizedAt ? new Date(inv.finalizedAt).toISOString() : '',
+          inv.locationName || (inv.businessSnapshot && inv.businessSnapshot.location && inv.businessSnapshot.location.name) || '',
+          (inv.issuedBy && inv.issuedBy.fullName) || '',
+          (inv.issuedBy && inv.issuedBy.role) || '',
         ]
           .map(cell)
           .join(',')
@@ -288,14 +308,15 @@ router.post(
 router.get(
   '/:id',
   asyncHandler(async (req, res) => {
-    const invoice = await findOwnedInvoice(req.user._id, req.params.id);
+    const invoice = await findAccessibleInvoice(req.user, req.params.id);
     res.json({ invoice });
   })
 );
 
-/* PUT /api/v1/invoices/:id */
+/* PUT /api/v1/invoices/:id — owner only (staff cannot edit finalized receipts) */
 router.put(
   '/:id',
+  requireOwner,
   validate({ body: invoiceSchema }),
   asyncHandler(async (req, res) => {
     const invoice = await updateInvoice(req.user, req.params.id, req.body);
@@ -303,18 +324,20 @@ router.put(
   })
 );
 
-/* DELETE /api/v1/invoices/:id — soft delete */
+/* DELETE /api/v1/invoices/:id — soft delete (owner only) */
 router.delete(
   '/:id',
+  requireOwner,
   asyncHandler(async (req, res) => {
     const result = await softDeleteInvoice(req.user, req.params.id);
     res.json(result);
   })
 );
 
-/* POST /api/v1/invoices/:id/restore */
+/* POST /api/v1/invoices/:id/restore — owner only */
 router.post(
   '/:id/restore',
+  requireOwner,
   asyncHandler(async (req, res) => {
     const invoice = await restoreInvoice(req.user, req.params.id);
     res.json({ invoice });
@@ -336,9 +359,10 @@ router.post(
   })
 );
 
-/* POST /api/v1/invoices/:id/payments/:paymentId/reverse */
+/* POST /api/v1/invoices/:id/payments/:paymentId/reverse — owner only */
 router.post(
   '/:id/payments/:paymentId/reverse',
+  requireOwner,
   moneyLimiter,
   idempotency(),
   asyncHandler(async (req, res) => {
@@ -352,7 +376,7 @@ router.post(
   '/:id/pdf',
   pdfLimiter,
   asyncHandler(async (req, res) => {
-    const invoice = await findOwnedInvoice(req.user._id, req.params.id);
+    const invoice = await findAccessibleInvoice(req.user, req.params.id);
     if (invoice.isDeleted) throw new AppError(404, 'NOT_FOUND', 'We could not find that invoice.');
     const { buffer, fileName, cached } = await pdfService.generateInvoicePdf(invoice, { kind: 'owner' });
     res.setHeader('Content-Type', 'application/pdf');
@@ -373,18 +397,20 @@ router.post(
   })
 );
 
-/* POST /api/v1/invoices/:id/revoke-link */
+/* POST /api/v1/invoices/:id/revoke-link — owner only */
 router.post(
   '/:id/revoke-link',
+  requireOwner,
   asyncHandler(async (req, res) => {
     const invoice = await revokeLink(req.user, req.params.id);
     res.json({ invoice });
   })
 );
 
-/* POST /api/v1/invoices/:id/regenerate-link */
+/* POST /api/v1/invoices/:id/regenerate-link — owner only */
 router.post(
   '/:id/regenerate-link',
+  requireOwner,
   asyncHandler(async (req, res) => {
     const invoice = await regenerateLink(req.user, req.params.id);
     res.json({ invoice });
@@ -397,7 +423,7 @@ router.post(
   emailLimiter,
   validate({ body: emailSchema }),
   asyncHandler(async (req, res) => {
-    const invoice = await findOwnedInvoice(req.user._id, req.params.id);
+    const invoice = await findAccessibleInvoice(req.user, req.params.id);
     if (invoice.isDeleted || invoice.shareRevoked) {
       throw new AppError(410, 'LINK_UNAVAILABLE', 'This link is no longer available. Regenerate the link before sending it.');
     }

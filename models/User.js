@@ -37,6 +37,19 @@ const userSchema = new mongoose.Schema(
     passwordHash: { type: String, required: true },
     /** 'user' sees the app; 'admin' can use the /api/v1/admin endpoints and the /admin app. */
     role: { type: String, enum: ['user', 'admin'], default: 'user' },
+    /**
+     * Account type: 'owner' is a normal business account; 'staff' is a receptionist login created
+     * by a Business-plan owner (no own business, plan or trial — inherits the owner's entitlements).
+     */
+    accountType: { type: String, enum: ['owner', 'staff'], default: 'owner', index: true },
+    /** Staff accounts only: the business they work for, their role, assigned location ids and status. */
+    staffBusinessId: { type: mongoose.Schema.Types.ObjectId, ref: 'BusinessProfile', default: null, index: true },
+    staffRole: { type: String, enum: ['receptionist', null], default: null },
+    staffLocationIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
+    staffStatus: { type: String, enum: ['active', 'disabled'], default: 'active' },
+    /** Staff accounts: force a password change on first login / after an owner-issued reset. */
+    mustChangePassword: { type: Boolean, default: false },
+    lastLoginAt: { type: Date, default: null },
     plan: { type: String, enum: PLAN_IDS, default: 'free' },
     planPeriod: { type: String, enum: ['monthly', 'annual'], default: 'monthly' },
     planRenewsAt: { type: Date, default: null },

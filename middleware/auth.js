@@ -1,6 +1,7 @@
 const User = require('../models/User');
 const { verifyAccessToken } = require('../utils/tokens');
 const { AppError } = require('../utils/AppError');
+const { isStaff, loadActorContext, staffInactiveError } = require('../services/team.service');
 
 async function requireAuth(req, res, next) {
   try {
@@ -13,10 +14,35 @@ async function requireAuth(req, res, next) {
     const user = await User.findById(payload.sub);
     if (!user || user.deletedAt) throw new AppError(401, 'UNAUTHORIZED', 'Please log in to continue.');
     req.user = user;
+
+    if (isStaff(user)) {
+      const ctx = await loadActorContext(user);
+      if (!ctx || !ctx.active) {
+        throw staffInactiveError(ctx || { isStaff: true, actor: user, teamEnabled: false });
+      }
+      // Staff must choose their own password before using the workspace (only /auth/me and the
+      // password-change endpoint stay reachable until then).
+      if (user.mustChangePassword) {
+        const path = String(req.originalUrl || '').split('?')[0];
+        const allowed = path === '/api/v1/auth/me' || path === '/api/v1/users/me/password';
+        if (!allowed) {
+          throw new AppError(403, 'PASSWORD_CHANGE_REQUIRED', 'Set a new password to continue.');
+        }
+      }
+      req.teamContext = ctx;
+    }
     next();
   } catch (err) {
     next(err);
   }
+}
+
+/** Reject staff accounts on owner-only actions (billing, business settings, destructive edits). */
+function requireOwner(req, res, next) {
+  if (req.user && isStaff(req.user)) {
+    return next(new AppError(403, 'STAFF_FORBIDDEN', 'Only the business owner can do this.'));
+  }
+  return next();
 }
 
 /**
@@ -39,4 +65,4 @@ async function optionalAuth(req, res, next) {
   next();
 }
 
-module.exports = { requireAuth, optionalAuth };
+module.exports = { requireAuth, requireOwner, optionalAuth };

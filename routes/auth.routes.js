@@ -13,6 +13,7 @@ const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { normalizePhone, maskPhone } = require('../utils/phone');
 const { safeUser } = require('../utils/user');
+const { isStaff, loadActorContext } = require('../services/team.service');
 const { issueOtp, verifyOtp } = require('../utils/otp');
 const {
   sha256,
@@ -132,7 +133,7 @@ router.post(
     const { fullName, phone, password, email, attribution } = req.body;
 
     let user = await User.findOne({ phone, deletedAt: null });
-    if (user && user.phoneVerified) {
+    if (user && (user.phoneVerified || user.accountType === 'staff')) {
       throw new AppError(409, 'PHONE_TAKEN', 'This phone number is already registered. Try logging in instead.');
     }
     if (email) {
@@ -223,6 +224,9 @@ router.post(
     if (!user) {
       throw new AppError(404, 'PHONE_NOT_REGISTERED', 'No account uses this phone number yet. Please create one.');
     }
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_EMAIL_LOGIN_ONLY', 'Staff accounts sign in with their email address and password.');
+    }
     const otp = await issueOtp(user, purpose, { channel: req.body.channel });
     res.json({
       sent: true,
@@ -245,6 +249,30 @@ router.post(
     const ok = await bcrypt.compare(password, user ? user.passwordHash : getDummyPasswordHash());
     if (!user || !ok) {
       throw new AppError(401, 'INVALID_CREDENTIALS', 'That phone/email or password is not correct.');
+    }
+
+    if (isStaff(user)) {
+      // Staff sign in with the email address + password set by the business owner. They inherit the
+      // owner's Business plan (or active 14-day trial) and never verify a phone via OTP.
+      if (!String(identifier || '').includes('@')) {
+        throw new AppError(401, 'INVALID_CREDENTIALS', 'Staff accounts sign in with their email address and password.');
+      }
+      if (user.staffStatus === 'disabled') {
+        throw new AppError(403, 'STAFF_DISABLED', 'This staff account has been disabled by the business owner.');
+      }
+      const ctx = await loadActorContext(user);
+      if (!ctx || !ctx.active) {
+        throw new AppError(
+          403,
+          'TEAM_INACTIVE',
+          "Your business's team access isn't active right now. Ask the business owner to renew the Business plan."
+        );
+      }
+      user.lastLoginAt = new Date();
+      await user.save();
+      const tokens = await issueSession(user);
+      res.json({ user: safeUser(user, { ownerUser: ctx.ownerUser, business: ctx.business }), ...tokens });
+      return;
     }
 
     if (!user.phoneVerified) {
@@ -278,6 +306,9 @@ router.post(
     if (!user) {
       throw new AppError(404, 'PHONE_NOT_REGISTERED', 'No account uses this phone number yet. Please create one.');
     }
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_EMAIL_LOGIN_ONLY', 'Staff accounts sign in with their email address and password.');
+    }
     const otp = await issueOtp(user, 'login', { channel: req.body.channel });
     res.json({
       sent: true,
@@ -298,6 +329,9 @@ router.post(
     const { phone, code } = req.body;
     const user = await User.findOne({ phone });
     if (!user) throw new AppError(400, 'OTP_INVALID', 'That code is not valid. Please request a new code.');
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_EMAIL_LOGIN_ONLY', 'Staff accounts sign in with their email address and password.');
+    }
 
     await verifyOtp(user, code, 'login');
     user.phoneVerified = true;
@@ -370,6 +404,8 @@ router.post(
     user.passwordHash = await bcrypt.hash(password, 12);
     user.resetTokenHash = undefined;
     user.resetTokenExpiresAt = undefined;
+    // A staff member who chose a new password via reset has completed the first-login step.
+    user.mustChangePassword = false;
     await user.save();
     await revokeAllForUser(user._id);
 
@@ -402,7 +438,10 @@ router.get(
   '/me',
   requireAuth,
   asyncHandler(async (req, res) => {
-    res.json({ user: safeUser(req.user) });
+    const ctx = req.teamContext;
+    res.json({
+      user: safeUser(req.user, ctx ? { ownerUser: ctx.ownerUser, business: ctx.business } : {}),
+    });
   })
 );
 

@@ -10,7 +10,8 @@ const RefreshToken = require('../models/RefreshToken');
 const { validate } = require('../middleware/validate');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
-const { safeUser } = require('../utils/user');
+const { safeUserFor } = require('../utils/user');
+const { isStaff } = require('../services/team.service');
 const { removeBusinessImages } = require('../utils/storage');
 const { normalizePhone, maskPhone } = require('../utils/phone');
 const { issueOtp, verifyOtp } = require('../utils/otp');
@@ -75,6 +76,9 @@ router.patch(
   asyncHandler(async (req, res) => {
     const user = req.user;
     const { fullName, email, largeTextMode } = req.body;
+    if (isStaff(user) && email !== undefined) {
+      throw new AppError(403, 'STAFF_FORBIDDEN', 'Only the business owner can change the account email. Your login email is managed by your employer.');
+    }
     if (fullName !== undefined) user.fullName = fullName;
     if (largeTextMode !== undefined) user.largeTextMode = !!largeTextMode;
     if (email !== undefined) {
@@ -111,7 +115,7 @@ router.patch(
       }
       throw err;
     }
-    res.json({ user: safeUser(user) });
+    res.json({ user: await safeUserFor(user) });
   })
 );
 
@@ -120,6 +124,9 @@ router.post(
   '/me/email/verify/request',
   asyncHandler(async (req, res) => {
     const user = req.user;
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_FORBIDDEN', 'Staff accounts do not need email verification.');
+    }
     if (!user.email) {
       throw new AppError(422, 'EMAIL_REQUIRED', 'Add an email address first, then verify it.', {
         fields: { email: 'Add an email address first, then verify it' },
@@ -150,17 +157,20 @@ router.post(
   validate({ body: emailVerifyCodeSchema }),
   asyncHandler(async (req, res) => {
     const user = req.user;
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_FORBIDDEN', 'Staff accounts do not need email verification.');
+    }
     if (!user.email) {
       throw new AppError(422, 'EMAIL_REQUIRED', 'Add an email address first, then verify it.', {
         fields: { email: 'Add an email address first, then verify it' },
       });
     }
-    if (user.emailVerified) return res.json({ user: safeUser(user) });
+    if (user.emailVerified) return res.json({ user: await safeUserFor(user) });
     await verifyOtp(user, req.body.code, 'verify-email');
     user.emailVerified = true;
     user.emailVerifiedAt = new Date();
     await user.save();
-    res.json({ user: safeUser(user) });
+    res.json({ user: await safeUserFor(user) });
   })
 );
 
@@ -178,10 +188,12 @@ router.post(
       });
     }
     user.passwordHash = await bcrypt.hash(newPassword, 12);
+    // Completing a forced first-login / owner-issued reset clears the temporary-password flag.
+    user.mustChangePassword = false;
     await user.save();
     await revokeAllForUser(user._id);
     const tokens = await issueSession(user);
-    res.json({ user: safeUser(user), ...tokens });
+    res.json({ user: await safeUserFor(user), ...tokens });
   })
 );
 
@@ -191,6 +203,9 @@ router.post(
   validate({ body: changePhoneRequestSchema }),
   asyncHandler(async (req, res) => {
     const user = req.user;
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_FORBIDDEN', 'Staff accounts sign in with email; ask the business owner to update your phone number.');
+    }
     const newPhone = req.body.newPhone;
     if (newPhone === user.phone) {
       throw new AppError(422, 'VALIDATION_ERROR', 'That is already your phone number.', {
@@ -222,6 +237,9 @@ router.post(
   validate({ body: changePhoneVerifySchema }),
   asyncHandler(async (req, res) => {
     const user = req.user;
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_FORBIDDEN', 'Staff accounts cannot change their phone number.');
+    }
     if (!user.otpNewPhone) {
       throw new AppError(400, 'OTP_INVALID', 'Request a code for your new number first.');
     }
@@ -234,15 +252,18 @@ router.post(
     user.otpNewPhone = undefined;
     user.phoneVerified = true;
     await user.save();
-    res.json({ user: safeUser(user) });
+    res.json({ user: await safeUserFor(user) });
   })
 );
 
-/* GET /api/v1/users/me/export */
+/* GET /api/v1/users/me/export — owner only */
 router.get(
   '/me/export',
   asyncHandler(async (req, res) => {
     const user = req.user;
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_FORBIDDEN', 'Only the business owner can export business data.');
+    }
     const [business, invoices, receivedReceipts] = await Promise.all([
       BusinessProfile.findOne({ userId: user._id }).lean(),
       Invoice.find({ userId: user._id, isDraft: false }).sort({ createdAt: 1 }).lean(),
@@ -251,7 +272,7 @@ router.get(
     const payload = {
       exportedAt: new Date().toISOString(),
       app: 'Receipts.online',
-      user: safeUser(user),
+      user: await safeUserFor(user),
       business: business || null,
       invoices,
       receivedReceipts,
@@ -268,6 +289,9 @@ router.delete(
   validate({ body: deleteSchema }),
   asyncHandler(async (req, res) => {
     const user = req.user;
+    if (isStaff(user)) {
+      throw new AppError(403, 'STAFF_FORBIDDEN', 'Staff accounts are managed by the business owner and cannot delete the account here.');
+    }
     const ok = await bcrypt.compare(req.body.password, user.passwordHash);
     if (!ok) {
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Your password is not correct.');
@@ -275,6 +299,10 @@ router.delete(
 
     const now = new Date();
     const business = await BusinessProfile.findOne({ userId: user._id });
+    const staffMembers = business
+      ? await User.find({ accountType: 'staff', staffBusinessId: business._id }).select('_id').lean()
+      : [];
+    const staffIds = staffMembers.map((s) => s._id);
 
     await logAudit({
       actor: user,
@@ -298,6 +326,9 @@ router.delete(
       Invoice.updateMany({ savedByUserIds: user._id }, { $pull: { savedByUserIds: user._id } }),
       business ? Counter.deleteMany({ businessId: business._id }) : Promise.resolve(),
       RefreshToken.deleteMany({ userId: user._id }),
+      // Owner deletion also removes the business's staff logins (receipts keep their issued-by snapshot).
+      staffIds.length ? User.deleteMany({ _id: { $in: staffIds }, accountType: 'staff' }) : Promise.resolve(),
+      staffIds.length ? RefreshToken.deleteMany({ userId: { $in: staffIds } }) : Promise.resolve(),
     ]);
 
     // Remove uploaded logo + stamp/signature from Cloudinary (or legacy local uploads) and anonymize the profile.
@@ -317,6 +348,7 @@ router.delete(
             stampOrSignatureUrl: null,
             savedItems: [],
             savedCustomers: [],
+            locations: [],
             automatedReminders: false,
             onlinePaymentsEnabled: false,
             deletedAt: now,

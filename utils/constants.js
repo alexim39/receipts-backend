@@ -36,6 +36,9 @@ const MAX_MEDIA_BYTES = 500 * 1024;
 const SAVED_ITEMS_MAX = 50;
 const SAVED_CUSTOMERS_MAX = 200;
 const SOFT_DELETE_RETENTION_DAYS = 30;
+// Business plan (and active 14-day trial) team limits.
+const TEAM_STAFF_LIMIT = 5;
+const TEAM_LOCATION_LIMIT = 3;
 
 const PRO_FEATURES = [
   'All free tier features',
@@ -109,6 +112,8 @@ module.exports = {
   SAVED_ITEMS_MAX,
   SAVED_CUSTOMERS_MAX,
   SOFT_DELETE_RETENTION_DAYS,
+  TEAM_STAFF_LIMIT,
+  TEAM_LOCATION_LIMIT,
   PRO_FEATURES,
   LAYOUT_STYLES,
   HEADER_ALIGNMENTS,

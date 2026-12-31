@@ -11,19 +11,24 @@ const { hasUnlimitedInvoices } = require('../services/entitlements');
 async function requireInvoiceQuota(req, res, next) {
   try {
     if (req.user) {
+      // Staff issue receipts under the business owner's plan (unlimited on Business / trial).
+      const ctx = req.teamContext;
+      const isStaff = !!(ctx && ctx.isStaff);
+      const owner = isStaff ? ctx.ownerUser : req.user;
       const isReplay = !!(req.body && (req.body.clientRequestId || req.body.draftKey));
-      if (!isReplay) {
+      if (!isReplay && owner) {
         // Starting the trial only takes effect for accounts that have never finalized before.
-        if (req.user.plan === 'free' && !req.user.trialUsedAt) {
+        // Staff never start a trial (their owner's plan governs the business).
+        if (!isStaff && owner.plan === 'free' && !owner.trialUsedAt) {
           const existing = await require('../models/Invoice').exists({
-            userId: req.user._id,
+            userId: owner._id,
             isDraft: false,
             finalizedAt: { $ne: null },
           });
-          if (!existing) await startTrialIfEligible(req.user);
+          if (!existing) await startTrialIfEligible(owner);
         }
-        if (hasUnlimitedInvoices(req.user)) return next();
-        await ensureQuota(req.user);
+        if (hasUnlimitedInvoices(owner)) return next();
+        await ensureQuota(owner);
       }
     }
     next();

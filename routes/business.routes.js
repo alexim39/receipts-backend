@@ -4,7 +4,9 @@ const { z } = require('zod');
 const BusinessProfile = require('../models/BusinessProfile');
 const Invoice = require('../models/Invoice');
 const { validate } = require('../middleware/validate');
+const { requireOwner } = require('../middleware/auth');
 const { moneyLimiter } = require('../middleware/rateLimit');
+const { loadActorContext } = require('../services/team.service');
 const { idempotency } = require('../middleware/idempotency');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
@@ -187,18 +189,27 @@ function mergeSignatureConfig(existing, incoming) {
   };
 }
 
-/* GET /api/v1/business */
+/* GET /api/v1/business — owners get their profile; staff get the (read-only) business they work for.
+   Staff only receive the locations they are assigned to. */
 router.get(
   '/',
   asyncHandler(async (req, res) => {
+    if (req.user.accountType === 'staff') {
+      const ctx = req.teamContext || (await loadActorContext(req.user));
+      if (!ctx || !ctx.business) return res.json({ business: null });
+      return res.json({
+        business: businessJson(ctx.ownerUser || req.user, ctx.business, { locationIds: ctx.staffLocationIds || [] }),
+      });
+    }
     const business = await BusinessProfile.findOne({ userId: req.user._id });
     res.json({ business: business ? businessJson(req.user, business) : null });
   })
 );
 
-/* PUT /api/v1/business */
+/* PUT /api/v1/business — owner only (staff cannot change business settings) */
 router.put(
   '/',
+  requireOwner,
   validate({ body: businessSchema }),
   asyncHandler(async (req, res) => {
     const body = req.body;
@@ -358,9 +369,10 @@ function detectImageType(buf) {
   return null;
 }
 
-/* POST /api/v1/business/media */
+/* POST /api/v1/business/media — owner only */
 router.post(
   '/media',
+  requireOwner,
   validate({ body: mediaSchema }),
   asyncHandler(async (req, res) => {
     const { kind, dataUrl } = req.body;
@@ -441,9 +453,10 @@ router.post(
   })
 );
 
-/* DELETE /api/v1/business/media/:kind */
+/* DELETE /api/v1/business/media/:kind — owner only */
 router.delete(
   '/media/:kind',
+  requireOwner,
   validate({ params: z.object({ kind: z.enum(['logo', 'stamp']) }) }),
   asyncHandler(async (req, res) => {
     const business = await BusinessProfile.findOne({ userId: req.user._id });
@@ -465,25 +478,28 @@ router.delete(
 /* Online payments — payout (settlement) account management            */
 /* ------------------------------------------------------------------ */
 
-/* GET /api/v1/business/payment-account */
+/* GET /api/v1/business/payment-account — owner only */
 router.get(
   '/payment-account',
+  requireOwner,
   asyncHandler(async (req, res) => {
     res.json(await onlinePayments.getPaymentAccountSummary(req.user));
   })
 );
 
-/* GET /api/v1/business/payment-account/banks — Nigerian banks for the payout account form */
+/* GET /api/v1/business/payment-account/banks — Nigerian banks for the payout account form (owner only) */
 router.get(
   '/payment-account/banks',
+  requireOwner,
   asyncHandler(async (req, res) => {
     res.json(await onlinePayments.listBankOptions());
   })
 );
 
-/* PUT /api/v1/business/payment-account — verify the bank account & connect it for online payments */
+/* PUT /api/v1/business/payment-account — verify the bank account & connect it for online payments (owner only) */
 router.put(
   '/payment-account',
+  requireOwner,
   moneyLimiter,
   validate({ body: paymentAccountSchema }),
   idempotency(),
@@ -494,9 +510,10 @@ router.put(
   })
 );
 
-/* DELETE /api/v1/business/payment-account — stop online payments (account is kept for re-connecting) */
+/* DELETE /api/v1/business/payment-account — stop online payments (account is kept for re-connecting, owner only) */
 router.delete(
   '/payment-account',
+  requireOwner,
   moneyLimiter,
   asyncHandler(async (req, res) => {
     const paymentAccount = await onlinePayments.disconnectPaymentAccount(req.user);

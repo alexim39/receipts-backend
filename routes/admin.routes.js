@@ -77,6 +77,7 @@ function adminUserRow(user, extra = {}) {
     email: user.email || '',
     phoneVerified: !!user.phoneVerified,
     role: user.role || 'user',
+    accountType: user.accountType || 'owner',
     plan: user.plan,
     planPeriod: user.planPeriod || 'monthly',
     planRenewsAt: user.planRenewsAt || null,
@@ -243,11 +244,12 @@ router.get(
       visitCampaignAgg,
       visitUtmAgg,
     ] = await Promise.all([
-        User.countDocuments({}),
-        User.countDocuments({ phoneVerified: true }),
-        User.countDocuments({ createdAt: { $gte: d7 } }),
-        User.countDocuments({ createdAt: { $gte: d30 } }),
+        User.countDocuments({ accountType: { $ne: 'staff' } }),
+        User.countDocuments({ phoneVerified: true, accountType: { $ne: 'staff' } }),
+        User.countDocuments({ createdAt: { $gte: d7 }, accountType: { $ne: 'staff' } }),
+        User.countDocuments({ createdAt: { $gte: d30 }, accountType: { $ne: 'staff' } }),
         User.aggregate([
+          { $match: { accountType: { $ne: 'staff' } } },
           {
             $group: {
               _id: '$plan',
@@ -278,7 +280,7 @@ router.get(
             },
           },
         ]),
-        User.countDocuments({ trialUsedAt: true }),
+        User.countDocuments({ trialUsedAt: true, accountType: { $ne: 'staff' } }),
         Invoice.aggregate([
           { $match: { isDraft: false } },
           {
@@ -311,7 +313,7 @@ router.get(
           { $match: { status: 'sent', sentAt: { $gte: d30 } } },
           { $group: { _id: { channel: '$channel' }, sent: { $sum: 1 } } },
         ]),
-        User.find({}).sort({ createdAt: -1 }).limit(8).lean(),
+        User.find({ accountType: { $ne: 'staff' } }).sort({ createdAt: -1 }).limit(8).lean(),
         AdminAudit.find({}).sort({ createdAt: -1 }).limit(8).lean(),
         // ---- Signup attribution (referral / campaign measurement) ----
         User.aggregate([
@@ -559,7 +561,8 @@ router.get(
     const now = new Date();
     const page = Math.max(1, parseInt(req.query.page || '1', 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit || '20', 10) || 20));
-    const filter = {};
+    // Staff logins inherit the owner's plan and are managed on the owner's Team page; list owners here.
+    const filter = { accountType: { $ne: 'staff' } };
 
     const q = String(req.query.q || '').trim().slice(0, 80);
     if (q) {
@@ -708,6 +711,9 @@ router.post(
     const userId = assertObjectId(req.params.id, 'account');
     const target = await User.findById(userId);
     if (!target) throw new AppError(404, 'NOT_FOUND', 'We could not find that account.');
+    if (target.accountType === 'staff') {
+      throw new AppError(422, 'VALIDATION_ERROR', "Staff accounts inherit the business owner's plan. Change the owner's plan instead.");
+    }
     const before = { plan: target.plan, planRenewsAt: target.planRenewsAt || null, period: target.planPeriod || 'monthly' };
     const { plan, days, period, note } = req.body;
 

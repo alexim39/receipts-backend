@@ -272,6 +272,7 @@ function llmsTxt(distDir, options = {}) {
     '- Currencies on invoices: Nigerian Naira (₦) plus USD, GBP, EUR, GHS and KES',
     designLine,
     '- Sharing: WhatsApp, email or link on every plan; SMS sharing on Starter, Pro and Business',
+    '- Team & locations (Business plan and the 14-day Pro trial): up to 5 receptionist logins across 3 office locations; staff sign in with their own email + password and issue receipts at their assigned branch',
     '- Online payments: customers pay invoice balances by card, bank transfer, USSD or QR through Paystack, settling directly to the business bank account',
     '- Invoice features: itemised lines, fixed discount, 7.5% VAT, amount in words, partial payments, automatic conversion from invoice to receipt when fully paid',
     `- Free monthly allowance: ${PLAN_DEFS.free.monthlyInvoiceLimit} invoices or receipts`,

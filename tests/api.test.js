@@ -511,6 +511,19 @@ describe('Invoice lifecycle', () => {
 
     const listAfter = await api().get('/api/v1/invoices').set(auth(u.token));
     expect(listAfter.body.total).toBe(2);
+    // List rows carry frozen preview metadata for dashboard grid thumbnails (no items/snapshot payload).
+    const previewRow = listAfter.body.items.find((x) => x.id === finalized.body.invoice.id);
+    expect(previewRow.preview).toMatchObject({
+      businessName: 'Chinedu & Sons Building Materials',
+      layoutStyle: 'classic-booklet',
+      primaryColor: '#008751',
+      headerAlignment: 'center',
+      showWatermark: true,
+      showBorderGrid: true,
+      logoUrl: null,
+    });
+    expect(previewRow.items).toBeUndefined();
+    expect(previewRow.businessSnapshot).toBeUndefined();
 
     // Saved customer & saved items were remembered on the business profile
     const business = await api().get('/api/v1/business').set(auth(u.token));
@@ -3523,4 +3536,617 @@ describe('Server-side PDF generation', () => {
       }
     }
   }, 240000);
+});
+
+describe('Team & locations (Business plan + active 14-day Pro trial)', () => {
+  let emailSeq = 0;
+  function uniqueEmail(prefix = 'staff') {
+    emailSeq += 1;
+    return `${prefix}.${Date.now()}.${emailSeq}@example.com`;
+  }
+
+  async function postLocation(token, overrides = {}) {
+    return api()
+      .post('/api/v1/team/locations')
+      .set(auth(token))
+      .send({ name: 'Lekki Branch', address: '12 Admiralty Way, Lekki', phone: '08030001111', ...overrides });
+  }
+
+  async function postStaff(token, overrides = {}) {
+    const email = overrides.email || uniqueEmail();
+    const password = overrides.password || 'TempPass123!';
+    const res = await api()
+      .post('/api/v1/team/staff')
+      .set(auth(token))
+      .send({
+        fullName: 'Ada Receptionist',
+        phone: overrides.phone,
+        locationIds: overrides.locationIds || [],
+        ...overrides,
+        email,
+        password,
+      });
+    return { res, email, password };
+  }
+
+  async function staffLoginAndSetPassword(email, tempPassword, newPassword = 'StaffPass123!') {
+    const login = await api().post('/api/v1/auth/login').send({ identifier: email, password: tempPassword });
+    expect(login.status).toBe(200);
+    expect(login.body.user.accountType).toBe('staff');
+    expect(login.body.user.mustChangePassword).toBe(true);
+    const blocked = await api().get('/api/v1/invoices').set(auth(login.body.accessToken));
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.error.code).toBe('PASSWORD_CHANGE_REQUIRED');
+    const changed = await api()
+      .post('/api/v1/users/me/password')
+      .set(auth(login.body.accessToken))
+      .send({ currentPassword: tempPassword, newPassword });
+    expect(changed.status).toBe(200);
+    expect(changed.body.user.mustChangePassword).toBe(false);
+    return {
+      token: changed.body.accessToken,
+      refreshToken: changed.body.refreshToken,
+      user: changed.body.user,
+      loginUser: login.body.user,
+    };
+  }
+
+  it('lets a trial account create locations & staff, with 3-location and 5-staff limits', async () => {
+    const u = await registerAndVerify();
+    expect(u.user.entitlements.isTrial).toBe(true);
+    expect(u.user.entitlements.features.teamManagement).toBe(true);
+
+    const before = await api().get('/api/v1/team').set(auth(u.token));
+    expect(before.status).toBe(200);
+    expect(before.body.team).toMatchObject({
+      enabled: true,
+      isTrial: true,
+      limits: { staff: 5, locations: 3 },
+      usage: { staff: 0, locations: 0 },
+    });
+
+    await setupBusiness(u.token);
+    const locs = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await postLocation(u.token, { name: `Branch ${i + 1}` });
+      expect(r.status).toBe(201);
+      expect(r.body.location.name).toBe(`Branch ${i + 1}`);
+      locs.push(r.body.location);
+    }
+    const fourth = await postLocation(u.token, { name: 'Branch 4' });
+    expect(fourth.status).toBe(403);
+    expect(fourth.body.error.code).toBe('TEAM_LIMIT_REACHED');
+
+    const missingLoc = await postStaff(u.token, { locationIds: [] });
+    expect(missingLoc.res.status).toBe(422);
+    expect(missingLoc.res.body.error.fields.locationIds).toBeTruthy();
+
+    const created = [];
+    for (let i = 0; i < 5; i++) {
+      const s = await postStaff(u.token, {
+        fullName: `Staffer ${i + 1}`,
+        email: uniqueEmail(`staff${i}`),
+        locationIds: [locs[i % 3].id],
+      });
+      expect(s.res.status).toBe(201);
+      expect(s.res.body.staff).toMatchObject({
+        fullName: `Staffer ${i + 1}`,
+        role: 'receptionist',
+        status: 'active',
+        mustChangePassword: true,
+      });
+      expect(s.res.body.staff.locationIds).toEqual([locs[i % 3].id]);
+      expect(s.res.body.staff.passwordHash).toBeUndefined();
+      created.push(s);
+    }
+    const sixth = await postStaff(u.token, { locationIds: [locs[0].id] });
+    expect(sixth.res.status).toBe(403);
+    expect(sixth.res.body.error.code).toBe('TEAM_LIMIT_REACHED');
+
+    const after = await api().get('/api/v1/team').set(auth(u.token));
+    expect(after.body.team.usage).toEqual({ staff: 5, locations: 3 });
+    expect(after.body.team.staff).toHaveLength(5);
+
+    const dup = await api()
+      .post('/api/v1/team/staff')
+      .set(auth(u.token))
+      .send({ fullName: 'Dup Staff', email: created[0].email, locationIds: [locs[0].id], password: 'TempPass123!' });
+    expect(dup.status).toBe(409);
+    expect(dup.body.error.code).toBe('EMAIL_TAKEN');
+  }, 90000);
+
+  it('lets staff sign in with email + temporary password, forces a password change, and blocks owner-only areas', async () => {
+    const u = await registerAndVerify({ fullName: 'Owner One' });
+    await setupBusiness(u.token);
+    const loc = (await postLocation(u.token, { name: 'Lekki Branch' })).body.location;
+    const { res: created, email, password } = await postStaff(u.token, {
+      fullName: 'Ada Receptionist',
+      locationIds: [loc.id],
+      phone: '08031112222',
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.team.usage.staff).toBe(1);
+
+    // Staff sign in with email, never phone/OTP
+    const badLogin = await api().post('/api/v1/auth/login').send({ identifier: '08031112222', password });
+    expect(badLogin.status).toBe(401);
+    const otpReq = await api().post('/api/v1/auth/otp/request').send({ phone: '08031112222' });
+    expect(otpReq.status).toBe(403);
+    expect(otpReq.body.error.code).toBe('STAFF_EMAIL_LOGIN_ONLY');
+
+    const login = await api().post('/api/v1/auth/login').send({ identifier: email, password });
+    expect(login.status).toBe(200);
+    expect(login.body.user).toMatchObject({ accountType: 'staff', mustChangePassword: true, email });
+    expect(login.body.user.phone).toBe('+2348031112222');
+    expect(login.body.user.staff).toMatchObject({
+      role: 'receptionist',
+      status: 'active',
+      locationIds: [loc.id],
+    });
+    // Inherits the owner's trial entitlements (including Team & locations)
+    expect(login.body.user.entitlements.isTrial).toBe(true);
+    expect(login.body.user.entitlements.features.teamManagement).toBe(true);
+    expect(login.body.user.entitlements.features.customBranding).toBe(true);
+
+    // Blocked from the workspace until the temporary password is changed
+    const blocked = await api().get('/api/v1/invoices').set(auth(login.body.accessToken));
+    expect(blocked.status).toBe(403);
+    expect(blocked.body.error.code).toBe('PASSWORD_CHANGE_REQUIRED');
+    const meBefore = await api().get('/api/v1/auth/me').set(auth(login.body.accessToken));
+    expect(meBefore.status).toBe(200);
+    expect(meBefore.body.user.mustChangePassword).toBe(true);
+
+    const changed = await api()
+      .post('/api/v1/users/me/password')
+      .set(auth(login.body.accessToken))
+      .send({ currentPassword: password, newPassword: 'StaffPass123!' });
+    expect(changed.status).toBe(200);
+    expect(changed.body.user.mustChangePassword).toBe(false);
+    expect(changed.body.accessToken).toBeTruthy();
+    const token = changed.body.accessToken;
+
+    const list = await api().get('/api/v1/invoices').set(auth(token));
+    expect(list.status).toBe(200);
+    expect(list.body.items).toEqual([]);
+
+    const biz = await api().get('/api/v1/business').set(auth(token));
+    expect(biz.status).toBe(200);
+    expect(biz.body.business.businessName).toBe('Chinedu & Sons Building Materials');
+    expect(biz.body.business.locations.map((l) => l.id)).toEqual([loc.id]);
+
+    // Owner-only areas are blocked for staff
+    const forbidden = [
+      ['put', '/api/v1/business', businessPayload()],
+      ['post', '/api/v1/business/media', { kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` }],
+      ['get', '/api/v1/business/payment-account'],
+      ['get', '/api/v1/invoices/stats'],
+      ['get', '/api/v1/invoices/export.csv'],
+      ['get', '/api/v1/payments/quotes'],
+      ['post', '/api/v1/team/locations', { name: 'Nope' }],
+      ['get', '/api/v1/users/me/export'],
+      ['delete', '/api/v1/users/me', { password: 'StaffPass123!' }],
+    ];
+    for (const [method, path, body] of forbidden) {
+      let req = api()[method](path).set(auth(token));
+      if (body !== undefined) req = req.send(body);
+      const r = await req;
+      expect(r.status).toBe(403);
+    }
+  }, 90000);
+
+  it('records location + issuer attribution, scopes receptionists to their locations, and keeps staff details private', async () => {
+    const u = await registerAndVerify({ fullName: 'Owner Two' });
+    await setupBusiness(u.token);
+    const lekki = (
+      await postLocation(u.token, { name: 'Lekki Branch', address: '12 Admiralty Way, Lekki', phone: '08030001111' })
+    ).body.location;
+    const ikeja = (
+      await postLocation(u.token, { name: 'Ikeja Branch', address: '5 Allen Avenue, Ikeja', phone: '08030002222' })
+    ).body.location;
+    const ada = await postStaff(u.token, {
+      fullName: 'Ada Receptionist',
+      email: uniqueEmail('ada'),
+      phone: '08031110001',
+      locationIds: [lekki.id],
+    });
+    expect(ada.res.status).toBe(201);
+    const bola = await postStaff(u.token, {
+      fullName: 'Bola Receptionist',
+      email: uniqueEmail('bola'),
+      phone: '08031110002',
+      locationIds: [ikeja.id],
+    });
+    expect(bola.res.status).toBe(201);
+    const adaSession = await staffLoginAndSetPassword(ada.email, ada.password);
+    const bolaSession = await staffLoginAndSetPassword(bola.email, bola.password);
+
+    // Staff must issue from their own assigned location
+    const noLoc = await api()
+      .post('/api/v1/invoices')
+      .set(auth(adaSession.token))
+      .send(invoicePayload({ locationId: undefined }));
+    expect(noLoc.status).toBe(422);
+    expect(noLoc.body.error.fields.locationId).toBeTruthy();
+    const wrongLoc = await api()
+      .post('/api/v1/invoices')
+      .set(auth(adaSession.token))
+      .send(invoicePayload({ locationId: ikeja.id }));
+    expect(wrongLoc.status).toBe(403);
+    expect(wrongLoc.body.error.code).toBe('LOCATION_FORBIDDEN');
+
+    // Ada issues a receipt at Lekki
+    const receipt = await api()
+      .post('/api/v1/invoices')
+      .set(auth(adaSession.token))
+      .send(
+        invoicePayload({
+          documentType: 'RECEIPT',
+          locationId: lekki.id,
+          customer: { name: 'Walk-in Customer', phone: '08029990000', email: '', address: '' },
+          items: [{ description: 'Ankara fabric', quantity: 2, unitPriceMinor: 500000 }],
+          discountMinor: 0,
+          vatRate: 0,
+        })
+      );
+    expect(receipt.status).toBe(201);
+    const rec = receipt.body.invoice;
+    expect(rec.userId).toBe(u.user.id);
+    expect(rec.locationId).toBe(lekki.id);
+    expect(rec.locationName).toBe('Lekki Branch');
+    expect(rec.issuedBy).toMatchObject({ fullName: 'Ada Receptionist', role: 'receptionist' });
+    expect(String(rec.issuedBy.userId)).toBe(adaSession.user.id);
+    expect(rec.businessSnapshot.location).toMatchObject({
+      name: 'Lekki Branch',
+      address: '12 Admiralty Way, Lekki',
+    });
+    expect(rec.businessSnapshot.location.phone).toMatch(/8030001111$/);
+
+    // Public payload exposes the branch contact details, never the staff member
+    const pub = await api().get(`/api/v1/public/invoices/${rec.publicSlug}`);
+    expect(pub.status).toBe(200);
+    expect(pub.body.business.location).toEqual(rec.businessSnapshot.location);
+    expect(pub.body.invoice.issuedBy).toBeUndefined();
+    expect(pub.body.business.issuedBy).toBeUndefined();
+    expect(JSON.stringify(pub.body)).not.toContain('Ada Receptionist');
+    expect(JSON.stringify(pub.body)).not.toContain(ada.email);
+
+    // Owner issues receipts at Lekki, Ikeja and the main office
+    const ownerLekki = await createInvoice(u.token, {
+      locationId: lekki.id,
+      items: [{ description: 'Cement', quantity: 1, unitPriceMinor: 1000000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(ownerLekki.status).toBe(201);
+    expect(ownerLekki.body.invoice.issuedBy).toMatchObject({ fullName: 'Owner Two', role: 'owner' });
+    const ownerIkeja = await createInvoice(u.token, {
+      locationId: ikeja.id,
+      items: [{ description: 'Paint', quantity: 1, unitPriceMinor: 700000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(ownerIkeja.status).toBe(201);
+    expect(ownerIkeja.body.invoice.locationName).toBe('Ikeja Branch');
+    const ownerMain = await createInvoice(u.token, {
+      items: [{ description: 'Service', quantity: 1, unitPriceMinor: 300000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(ownerMain.status).toBe(201);
+    expect(ownerMain.body.invoice.locationId).toBeNull();
+    expect(ownerMain.body.invoice.businessSnapshot.location).toBeNull();
+
+    // Owner sees every receipt and can filter by location or issuer
+    const all = await api().get('/api/v1/invoices').set(auth(u.token));
+    expect(all.body.total).toBe(4);
+    const ownerListLekki = await api().get(`/api/v1/invoices?locationId=${lekki.id}`).set(auth(u.token));
+    expect(ownerListLekki.body.total).toBe(2);
+    const byAda = await api().get(`/api/v1/invoices?issuedBy=${adaSession.user.id}`).set(auth(u.token));
+    expect(byAda.body.total).toBe(1);
+    expect(byAda.body.items[0].id).toBe(rec.id);
+    expect(byAda.body.items[0]).toMatchObject({
+      locationName: 'Lekki Branch',
+      issuedBy: { fullName: 'Ada Receptionist', role: 'receptionist' },
+    });
+    const byMe = await api().get('/api/v1/invoices?issuedBy=me').set(auth(u.token));
+    expect(byMe.body.total).toBe(3); // ownerLekki + ownerIkeja + ownerMain
+
+    // Staff lists are location-scoped: Ada sees Lekki (2), Bola sees Ikeja (1)
+    const adaList = await api().get('/api/v1/invoices').set(auth(adaSession.token));
+    expect(adaList.status).toBe(200);
+    expect(adaList.body.total).toBe(2);
+    expect(new Set(adaList.body.items.map((i) => i.id))).toEqual(new Set([rec.id, ownerLekki.body.invoice.id]));
+    const adaMine = await api().get('/api/v1/invoices?issuedBy=me').set(auth(adaSession.token));
+    expect(adaMine.body.total).toBe(1);
+    expect(adaMine.body.items[0].id).toBe(rec.id);
+    const bolaList = await api().get('/api/v1/invoices').set(auth(bolaSession.token));
+    expect(bolaList.body.total).toBe(1);
+    expect(bolaList.body.items[0].id).toBe(ownerIkeja.body.invoice.id);
+    const bolaCross = await api().get('/api/v1/invoices?locationId=' + lekki.id).set(auth(bolaSession.token));
+    expect(bolaCross.status).toBe(403);
+    expect(bolaCross.body.error.code).toBe('LOCATION_FORBIDDEN');
+    const bolaTrash = await api().get('/api/v1/invoices?trash=1').set(auth(bolaSession.token));
+    expect(bolaTrash.status).toBe(403);
+
+    // Cross-location access is impossible (404 hides existence)
+    const bolaPeek = await api().get(`/api/v1/invoices/${rec.id}`).set(auth(bolaSession.token));
+    expect(bolaPeek.status).toBe(404);
+    const bolaPay = await api()
+      .post(`/api/v1/invoices/${ownerLekki.body.invoice.id}/payments`)
+      .set(auth(bolaSession.token))
+      .send({ full: true, method: 'cash' });
+    expect(bolaPay.status).toBe(404);
+
+    // Ada can record a payment on an unpaid invoice from her own location (front-desk flow)
+    const paid = await api()
+      .post(`/api/v1/invoices/${ownerLekki.body.invoice.id}/payments`)
+      .set(auth(adaSession.token))
+      .send({ full: true, method: 'cash' });
+    expect(paid.status).toBe(201);
+    expect(paid.body.invoice.status).toBe('PAID');
+    expect(paid.body.invoice.documentType).toBe('RECEIPT');
+    expect(paid.body.invoice.issuedBy.fullName).toBe('Owner Two'); // issuer unchanged by payment recording
+    const paymentId = paid.body.invoice.payments[0]._id;
+
+    // Receptionists cannot edit/delete/void/reverse finalized receipts (owner only)
+    const editAttempt = await api()
+      .put(`/api/v1/invoices/${ownerLekki.body.invoice.id}`)
+      .set(auth(adaSession.token))
+      .send(invoicePayload({ locationId: lekki.id }));
+    expect(editAttempt.status).toBe(403);
+    expect(editAttempt.body.error.code).toBe('STAFF_FORBIDDEN');
+    const deleteAttempt = await api().delete(`/api/v1/invoices/${ownerLekki.body.invoice.id}`).set(auth(adaSession.token));
+    expect(deleteAttempt.status).toBe(403);
+    const reverseAttempt = await api()
+      .post(`/api/v1/invoices/${ownerLekki.body.invoice.id}/payments/${paymentId}/reverse`)
+      .set(auth(adaSession.token));
+    expect(reverseAttempt.status).toBe(403);
+    const revokeAttempt = await api().post(`/api/v1/invoices/${rec.id}/revoke-link`).set(auth(adaSession.token));
+    expect(revokeAttempt.status).toBe(403);
+
+    // Staff drafts are private to that staff login and finalize cleanly under the owner's business
+    const draftKey = `staff-draft-${Date.now()}`;
+    const draftSave = await api()
+      .post('/api/v1/invoices/drafts')
+      .set(auth(adaSession.token))
+      .send({ draftKey, data: { customerName: 'Draft Customer' } });
+    expect(draftSave.status).toBe(200);
+    const draftPayload = invoicePayload({
+      documentType: 'RECEIPT',
+      locationId: lekki.id,
+      draftKey,
+      clientRequestId: `staff-req-${Date.now()}`,
+      customer: { name: 'Draft Customer', phone: '', email: '', address: '' },
+      items: [{ description: 'Tailoring', quantity: 1, unitPriceMinor: 400000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    const draftFinal = await api().post('/api/v1/invoices').set(auth(adaSession.token)).send(draftPayload);
+    expect(draftFinal.status).toBe(201);
+    expect(draftFinal.body.invoice.issuedBy.fullName).toBe('Ada Receptionist');
+    expect(draftFinal.body.invoice.userId).toBe(u.user.id);
+    const draftReplay = await api().post('/api/v1/invoices').set(auth(adaSession.token)).send(draftPayload);
+    expect(draftReplay.status).toBe(200);
+    expect(draftReplay.body.invoice.id).toBe(draftFinal.body.invoice.id);
+  }, 90000);
+
+  it('gates team access to Business or the trial, suspends staff when it lapses, and lets the owner disable/reset/remove staff', async () => {
+    const u = await registerAndVerify({ fullName: 'Owner Three' });
+    await setupBusiness(u.token);
+    // Trial allows team creation + staff login
+    const loc = (await postLocation(u.token, { name: 'Aba Branch' })).body.location;
+    const ada = await postStaff(u.token, {
+      fullName: 'Ada Aba',
+      email: uniqueEmail('ada.aba'),
+      locationIds: [loc.id],
+    });
+    const session = await staffLoginAndSetPassword(ada.email, ada.password);
+
+    // End trial → Free: team locked, existing staff suspended
+    await endTrial(u);
+    const meFree = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(meFree.body.user.entitlements.isTrial).toBe(false);
+    expect(meFree.body.user.entitlements.features.teamManagement).toBe(false);
+    const teamFree = await api().get('/api/v1/team').set(auth(u.token));
+    expect(teamFree.status).toBe(200);
+    expect(teamFree.body.team).toMatchObject({ enabled: false, usage: { staff: 1, locations: 1 } });
+    const lockedLoc = await postLocation(u.token, { name: 'Blocked Branch' });
+    expect(lockedLoc.status).toBe(403);
+    expect(lockedLoc.body.error.code).toBe('TEAM_FEATURE_REQUIRED');
+    expect(lockedLoc.body.error.meta.requiredPlan).toBe('business');
+    const lockedStaff = await postStaff(u.token, { locationIds: [loc.id] });
+    expect(lockedStaff.res.status).toBe(403);
+    expect(lockedStaff.res.body.error.code).toBe('TEAM_FEATURE_REQUIRED');
+    const staffBlocked = await api().get('/api/v1/invoices').set(auth(session.token));
+    expect(staffBlocked.status).toBe(403);
+    expect(staffBlocked.body.error.code).toBe('TEAM_INACTIVE');
+    const staffLoginBlocked = await api().post('/api/v1/auth/login').send({ identifier: ada.email, password: 'StaffPass123!' });
+    expect(staffLoginBlocked.status).toBe(403);
+    expect(staffLoginBlocked.body.error.code).toBe('TEAM_INACTIVE');
+
+    // Paid Pro does NOT include Team & locations
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'pro' });
+    const mePro = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(mePro.body.user.entitlements.effectivePlan).toBe('pro');
+    expect(mePro.body.user.entitlements.features.teamManagement).toBe(false);
+    expect((await postLocation(u.token, { name: 'Still Blocked' })).status).toBe(403);
+    expect((await api().get('/api/v1/invoices').set(auth(session.token))).status).toBe(403);
+
+    // Business plan unlocks team again (existing staff + new locations)
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'business' });
+    const meBiz = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(meBiz.body.user.entitlements.features.teamManagement).toBe(true);
+    const teamBiz = await api().get('/api/v1/team').set(auth(u.token));
+    expect(teamBiz.body.team.enabled).toBe(true);
+    const loc2 = await postLocation(u.token, { name: 'Aba Road Branch' });
+    expect(loc2.status).toBe(201);
+    const staffWorks = await api().get('/api/v1/invoices').set(auth(session.token));
+    expect(staffWorks.status).toBe(200);
+
+    // Disable → immediate block + no login; re-enable restores access
+    const staffId = session.user.id;
+    const disabled = await api().patch(`/api/v1/team/staff/${staffId}`).set(auth(u.token)).send({ status: 'disabled' });
+    expect(disabled.status).toBe(200);
+    expect(disabled.body.staff.status).toBe('disabled');
+    const blockedDisabled = await api().get('/api/v1/invoices').set(auth(session.token));
+    expect(blockedDisabled.status).toBe(403);
+    expect(blockedDisabled.body.error.code).toBe('STAFF_DISABLED');
+    const loginDisabled = await api().post('/api/v1/auth/login').send({ identifier: ada.email, password: 'StaffPass123!' });
+    expect(loginDisabled.status).toBe(403);
+    expect(loginDisabled.body.error.code).toBe('STAFF_DISABLED');
+    const enabled = await api()
+      .patch(`/api/v1/team/staff/${staffId}`)
+      .set(auth(u.token))
+      .send({ status: 'active', fullName: 'Ada Updated', locationIds: [loc.id, loc2.body.location.id] });
+    expect(enabled.status).toBe(200);
+    expect(enabled.body.staff.fullName).toBe('Ada Updated');
+    expect(enabled.body.staff.locationIds).toHaveLength(2);
+    const loginAgain = await api().post('/api/v1/auth/login').send({ identifier: ada.email, password: 'StaffPass123!' });
+    expect(loginAgain.status).toBe(200);
+
+    // Owner password reset invalidates the old password and forces a fresh temporary password
+    const resetPw = await api()
+      .post(`/api/v1/team/staff/${staffId}/reset-password`)
+      .set(auth(u.token))
+      .send({ password: 'ResetTemp456!' });
+    expect(resetPw.status).toBe(200);
+    expect(resetPw.body.staff.mustChangePassword).toBe(true);
+    const oldPw = await api().post('/api/v1/auth/login').send({ identifier: ada.email, password: 'StaffPass123!' });
+    expect(oldPw.status).toBe(401);
+    const afterReset = await staffLoginAndSetPassword(ada.email, 'ResetTemp456!', 'FinalPass789!');
+
+    // Remove staff: receipts keep their attribution, the login stops working, and the seat is freed
+    const lastReceipt = await api()
+      .post('/api/v1/invoices')
+      .set(auth(afterReset.token))
+      .send(
+        invoicePayload({
+          documentType: 'RECEIPT',
+          locationId: loc.id,
+          customer: { name: 'Final Customer', phone: '', email: '', address: '' },
+          items: [{ description: 'Item', quantity: 1, unitPriceMinor: 100000 }],
+          discountMinor: 0,
+          vatRate: 0,
+        })
+      );
+    expect(lastReceipt.status).toBe(201);
+    const removed = await api().delete(`/api/v1/team/staff/${staffId}`).set(auth(u.token));
+    expect(removed.status).toBe(200);
+    expect(removed.body.team.usage.staff).toBe(0);
+    const removedAccess = await api().get('/api/v1/invoices').set(auth(afterReset.token));
+    expect(removedAccess.status).toBe(401);
+    const removedLogin = await api().post('/api/v1/auth/login').send({ identifier: ada.email, password: 'FinalPass789!' });
+    expect(removedLogin.status).toBe(401);
+
+    const ownerList = await api().get('/api/v1/invoices').set(auth(u.token));
+    expect(ownerList.body.total).toBe(1);
+    expect(ownerList.body.items[0].issuedBy.fullName).toBe('Ada Updated');
+    expect(ownerList.body.items[0].locationName).toBe('Aba Branch');
+    // The freed seat can be reused
+    const replacement = await postStaff(u.token, { fullName: 'New Receptionist', locationIds: [loc.id] });
+    expect(replacement.res.status).toBe(201);
+  }, 90000);
+
+  it('handles location edits safely (frozen receipts, reassignment needed) and exports location/issuer columns for Business', async () => {
+    const u = await registerAndVerify({ fullName: 'Owner Four' });
+    await setupBusiness(u.token);
+    const l1 = (
+      await postLocation(u.token, { name: 'Yaba Branch', address: '1 Herbert Macaulay Way', phone: '08035550001' })
+    ).body.location;
+    const l2 = (await postLocation(u.token, { name: 'Surulere Branch' })).body.location;
+    const profile = await api().get('/api/v1/business').set(auth(u.token));
+    expect(profile.body.business.locations).toHaveLength(2);
+
+    const s = await postStaff(u.token, {
+      fullName: 'Chidi Clerk',
+      email: uniqueEmail('chidi'),
+      locationIds: [l1.id],
+    });
+    const staffId = s.res.body.staff.id;
+    const staffSession = await staffLoginAndSetPassword(s.email, s.password);
+
+    await endTrial(u);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'business' });
+
+    // Staff receipt at Yaba
+    const inv = await api()
+      .post('/api/v1/invoices')
+      .set(auth(staffSession.token))
+      .send(
+        invoicePayload({
+          documentType: 'RECEIPT',
+          locationId: l1.id,
+          customer: { name: 'Yaba Buyer', phone: '', email: '', address: '' },
+          items: [{ description: 'Rice bag', quantity: 1, unitPriceMinor: 1200000 }],
+          discountMinor: 0,
+          vatRate: 0,
+        })
+      );
+    expect(inv.status).toBe(201);
+
+    // Cannot delete a location while a staff member is only assigned to it
+    const delBlocked = await api().delete(`/api/v1/team/locations/${l1.id}`).set(auth(u.token));
+    expect(delBlocked.status).toBe(409);
+    expect(delBlocked.body.error.code).toBe('LOCATION_IN_USE');
+
+    // Reassign the staff member to Surulere, rename it, then remove Yaba
+    const reassign = await api()
+      .patch(`/api/v1/team/staff/${staffId}`)
+      .set(auth(u.token))
+      .send({ locationIds: [l2.id] });
+    expect(reassign.status).toBe(200);
+    expect(reassign.body.staff.locationIds).toEqual([l2.id]);
+    const rename = await api()
+      .put(`/api/v1/team/locations/${l2.id}`)
+      .set(auth(u.token))
+      .send({ name: 'Surulere Main', address: '9 Bode Thomas', phone: '08035550002' });
+    expect(rename.status).toBe(200);
+    expect(rename.body.location.name).toBe('Surulere Main');
+    const del = await api().delete(`/api/v1/team/locations/${l1.id}`).set(auth(u.token));
+    expect(del.status).toBe(200);
+
+    // Existing receipt keeps its frozen Yaba snapshot (also on the public link)
+    const old = await api().get(`/api/v1/invoices/${inv.body.invoice.id}`).set(auth(u.token));
+    expect(old.body.invoice.businessSnapshot.location.name).toBe('Yaba Branch');
+    const pubOld = await api().get(`/api/v1/public/invoices/${inv.body.invoice.publicSlug}`);
+    expect(pubOld.body.business.location.name).toBe('Yaba Branch');
+
+    // Staff reassigned to Surulere can no longer open the Yaba receipt
+    const staffOld = await api().get(`/api/v1/invoices/${inv.body.invoice.id}`).set(auth(staffSession.token));
+    expect(staffOld.status).toBe(404);
+
+    // New receipt from staff uses the renamed branch
+    const inv2 = await api()
+      .post('/api/v1/invoices')
+      .set(auth(staffSession.token))
+      .send(
+        invoicePayload({
+          documentType: 'RECEIPT',
+          locationId: l2.id,
+          customer: { name: 'Surulere Buyer', phone: '', email: '', address: '' },
+          items: [{ description: 'Beans bag', quantity: 1, unitPriceMinor: 900000 }],
+          discountMinor: 0,
+          vatRate: 0,
+        })
+      );
+    expect(inv2.status).toBe(201);
+    expect(inv2.body.invoice.businessSnapshot.location).toMatchObject({
+      name: 'Surulere Main',
+      address: '9 Bode Thomas',
+    });
+
+    // Business CSV export includes Location + Issued By columns
+    const csv = await api().get('/api/v1/invoices/export.csv').set(auth(u.token));
+    expect(csv.status).toBe(200);
+    expect(csv.text).toContain('Location');
+    expect(csv.text).toContain('Issued By');
+    expect(csv.text).toContain('Yaba Branch');
+    expect(csv.text).toContain('Surulere Main');
+    expect(csv.text).toContain('Chidi Clerk');
+    expect(csv.text).toContain('receptionist');
+
+    // Staff can't export
+    const staffCsv = await api().get('/api/v1/invoices/export.csv').set(auth(staffSession.token));
+    expect(staffCsv.status).toBe(403);
+  }, 90000);
 });

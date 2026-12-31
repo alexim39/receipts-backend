@@ -437,6 +437,7 @@ describe('Plan entitlements, tiers & trial', () => {
       hideFooter: true,
       premiumTemplates: true,
       businessTemplates: false,
+      teamManagement: true,
     });
     expect(ent.trial.daysLeft).toBe(13);
     expect(ent.trial.endsToday).toBe(false);
@@ -484,6 +485,7 @@ describe('Plan entitlements, tiers & trial', () => {
     expect(expired.limits.monthlyInvoices).toBe(10);
     expect(expired.features.customBranding).toBe(false);
     expect(expired.features.hideFooter).toBe(false);
+    expect(expired.features.teamManagement).toBe(false);
     expect(expired.trial.available).toBe(false);
     expect(expired.trial.daysLeft).toBe(0);
     expect(expired.trial.endsToday).toBe(false);
@@ -510,6 +512,7 @@ describe('Plan entitlements, tiers & trial', () => {
       csvExport: false,
       premiumTemplates: false,
       businessTemplates: false,
+      teamManagement: false,
       onlineFeeBps: 100,
     });
     expect(starter.limits.reminderSmsPerMonth).toBe(30);
@@ -526,6 +529,7 @@ describe('Plan entitlements, tiers & trial', () => {
       onlineFeeBps: 75,
       premiumTemplates: true,
       businessTemplates: false,
+      teamManagement: false,
     });
     expect(pro.limits.reminderSmsPerMonth).toBe(100);
 
@@ -537,6 +541,7 @@ describe('Plan entitlements, tiers & trial', () => {
       onlineFeeBps: 55,
       premiumTemplates: true,
       businessTemplates: true,
+      teamManagement: true,
     });
     expect(business.limits.reminderSmsPerMonth).toBe(300);
     expect(entitlements.publicTier('free').templates).toEqual(['classic-booklet', 'modern-corporate', 'thermal-pos']);

@@ -18,6 +18,7 @@ const { whatsappMessage, reminderMessage, publicLink } = require('./share.servic
 const { buildSignatureSnapshot, buildCustomerSignatureRef, publicCustomerSignature } = require('../utils/signature');
 const { normalizeTemplateId, effectiveTemplateId } = require('../utils/templates');
 const { resolveEntitlements } = require('./entitlements');
+const { requireActiveContext, assertOwner } = require('./team.service');
 const notifications = require('./notification.service');
 
 const SETTING_KEYS = ['fullName'];
@@ -154,10 +155,75 @@ async function findOwnedInvoice(userId, id, { includeDeleted = false } = {}) {
   return doc;
 }
 
+function locationObjectIds(locationIds) {
+  return (locationIds || []).filter((id) => mongoose.isValidObjectId(id)).map((id) => new mongoose.Types.ObjectId(String(id)));
+}
+
+/**
+ * Find an invoice the current actor may access:
+ *  - owner: any invoice of their business (userId = owner id, which includes staff-issued invoices)
+ *  - receptionist: only invoices issued at their assigned location(s) for the same business
+ */
+async function findAccessibleInvoice(user, id, { includeDeleted = false, ctx = null } = {}) {
+  assertObjectId(id);
+  const c = ctx || (await requireActiveContext(user));
+  const query = c.isStaff
+    ? {
+        _id: id,
+        businessId: c.businessId,
+        isDraft: false,
+        locationId: { $in: locationObjectIds(c.staffLocationIds) },
+      }
+    : { _id: id, userId: c.ownerId, isDraft: false };
+  const doc = await Invoice.findOne(query);
+  if (!doc || (!includeDeleted && doc.isDeleted)) {
+    throw new AppError(404, 'NOT_FOUND', 'We could not find that invoice.');
+  }
+  return doc;
+}
+
+/** Resolve and authorize the branch/location an invoice is being issued from. */
+function resolveInvoiceLocation(ctx, rawLocationId) {
+  const business = ctx.business;
+  const locations = business && Array.isArray(business.locations) ? business.locations : [];
+  const has = rawLocationId !== undefined && rawLocationId !== null && String(rawLocationId).trim() !== '';
+  const find = (id) => locations.find((l) => String(l._id) === String(id));
+
+  if (ctx.isStaff) {
+    if (!has) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Choose the location you are issuing from.', {
+        fields: { locationId: 'Choose a location' },
+      });
+    }
+    const loc = find(rawLocationId);
+    if (!loc || !(ctx.staffLocationIds || []).includes(String(loc._id))) {
+      throw new AppError(403, 'LOCATION_FORBIDDEN', 'You can only issue receipts for your assigned location.');
+    }
+    return {
+      locationId: loc._id,
+      locationName: loc.name || '',
+      locationSnapshot: { name: loc.name || '', address: loc.address || '', phone: loc.phone || '' },
+    };
+  }
+
+  if (!has) return { locationId: null, locationName: '', locationSnapshot: null };
+  const loc = find(rawLocationId);
+  if (!loc) {
+    throw new AppError(422, 'VALIDATION_ERROR', 'That location no longer exists. Choose another location.', {
+      fields: { locationId: 'Choose a valid location' },
+    });
+  }
+  return {
+    locationId: loc._id,
+    locationName: loc.name || '',
+    locationSnapshot: { name: loc.name || '', address: loc.address || '', phone: loc.phone || '' },
+  };
+}
+
 /** Persist new customer/item entries the owner asked to remember. */
-async function maybeSaveSavedEntries(user, body) {
+async function maybeSaveSavedEntries(user, body, businessArg = null) {
   if (!body.saveCustomer && !body.saveItems) return;
-  const business = await BusinessProfile.findOne({ userId: user._id });
+  const business = businessArg || (await BusinessProfile.findOne({ userId: user._id }));
   if (!business) return;
   let changed = false;
 
@@ -213,9 +279,11 @@ async function upsertDraft(user, draftKey, data) {
   if (!key || key.length > 80) {
     throw new AppError(422, 'VALIDATION_ERROR', 'Draft key is missing.', { fields: { draftKey: 'Draft key is missing' } });
   }
+  const ctx = await requireActiveContext(user);
   const payload = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
   // Never allow a late autosave to turn an already-finalized invoice back into a draft.
-  const finalized = await Invoice.findOne({ userId: user._id, draftKey: key, isDraft: false }).select('_id').lean();
+  // Finalized invoices always carry the owner's userId (even when a staff member issued them).
+  const finalized = await Invoice.findOne({ userId: ctx.ownerId, draftKey: key, isDraft: false }).select('_id').lean();
   if (finalized) {
     throw new AppError(409, 'DRAFT_ALREADY_FINALIZED', 'This draft has already been saved as an invoice.');
   }
@@ -279,21 +347,25 @@ function applyPaymentSummary(inv) {
 }
 
 async function finalizeInvoice(user, body) {
+  const ctx = await requireActiveContext(user);
+  const owner = ctx.ownerUser;
+  const ownerId = ctx.ownerId;
+
   // 1. Idempotent replay by clientRequestId (fast path — no lock needed)
   if (body.clientRequestId) {
-    const existing = await Invoice.findOne({ userId: user._id, clientRequestId: body.clientRequestId, isDraft: false });
+    const existing = await Invoice.findOne({ userId: ownerId, clientRequestId: body.clientRequestId, isDraft: false });
     if (existing) return { invoice: existing, created: false };
   }
 
   // 2. If finalizing a known draft, return it when already finalized
   if (body.draftKey) {
-    const alreadyFinalized = await Invoice.findOne({ userId: user._id, draftKey: body.draftKey, isDraft: false });
+    const alreadyFinalized = await Invoice.findOne({ userId: ownerId, draftKey: body.draftKey, isDraft: false });
     if (alreadyFinalized) return { invoice: alreadyFinalized, created: false };
   }
 
-  // Serialize finalize per account so two concurrent requests cannot both pass the quota check.
+  // Serialize finalize per business owner so two concurrent requests cannot both pass the quota check.
   const lockId = crypto.randomUUID();
-  const locked = await acquireFinalizeLock(user._id, lockId);
+  const locked = await acquireFinalizeLock(ownerId, lockId);
   if (!locked) {
     throw new AppError(409, 'REQUEST_IN_PROGRESS', 'Another invoice is being saved right now. Please try again in a moment.', {
       fix: 'Wait a second and try again.',
@@ -304,29 +376,31 @@ async function finalizeInvoice(user, body) {
   try {
     // Re-check replays now that we hold the lock (a concurrent duplicate may have just completed).
     if (body.clientRequestId) {
-      const existing = await Invoice.findOne({ userId: user._id, clientRequestId: body.clientRequestId, isDraft: false });
+      const existing = await Invoice.findOne({ userId: ownerId, clientRequestId: body.clientRequestId, isDraft: false });
       if (existing) return { invoice: existing, created: false };
     }
     let draftDoc = null;
     if (body.draftKey) {
-      const alreadyFinalized = await Invoice.findOne({ userId: user._id, draftKey: body.draftKey, isDraft: false });
+      const alreadyFinalized = await Invoice.findOne({ userId: ownerId, draftKey: body.draftKey, isDraft: false });
       if (alreadyFinalized) return { invoice: alreadyFinalized, created: false };
+      // Drafts belong to whoever was composing them (owner or staff login).
       draftDoc = await Invoice.findOne({ userId: user._id, draftKey: body.draftKey, isDraft: true });
     }
 
     // 3. New accounts already started the one-time 14-day Pro trial at sign-up; this call is
     //    only a fallback for legacy free accounts (idempotent, no-op when already used/active).
-    //    Quota is then checked against the effective plan (trial = unlimited).
-    await startTrialIfEligible(user);
-    await ensureQuota(user);
+    //    Quota is then checked against the owner's effective plan (trial = unlimited).
+    if (!ctx.isStaff) await startTrialIfEligible(owner);
+    await ensureQuota(owner);
 
-    // 4. Business snapshot & totals
-    const business = await BusinessProfile.findOne({ userId: user._id });
+    // 4. Business snapshot, location & totals
+    const business = ctx.business;
     if (!business) {
       throw new AppError(422, 'VALIDATION_ERROR', 'Set up your business profile first.', {
         fields: { business: 'Set up your business profile first' },
       });
     }
+    const location = resolveInvoiceLocation(ctx, body.locationId);
     const totals = computeTotals({
       items: body.items,
       discountMinor: body.discountMinor ?? 0,
@@ -346,18 +420,24 @@ async function finalizeInvoice(user, body) {
     // Digital signature: auto-generated from the owner's filled-in details and frozen on the snapshot.
     // Template gating: downgraded/expired accounts fall back to Classic booklet for new invoices.
     const finalizedAt = new Date();
-    const ent = resolveEntitlements(user);
+    const ent = resolveEntitlements(owner);
     const snapshot = businessSnapshotFrom(business, ent.effectivePlan);
+    snapshot.location = location.locationSnapshot;
     snapshot.capturedAt = finalizedAt;
-    snapshot.signature = buildSignatureSnapshot(user, business, {
+    snapshot.signature = buildSignatureSnapshot(owner, business, {
       invoiceNumber,
       grandTotalMinor: totals.grandTotalMinor,
       finalizedAt,
     });
 
     const data = {
-      userId: user._id,
+      // Owner-issued and staff-issued receipts both belong to the owner's business (userId = owner),
+      // so every existing report, reminder, quota and payment flow includes them automatically.
+      userId: ownerId,
       businessId: business._id,
+      locationId: location.locationId,
+      locationName: location.locationName,
+      issuedBy: { userId: user._id, fullName: user.fullName || '', role: ctx.role },
       isDraft: false,
       documentType: isReceipt ? 'RECEIPT' : 'INVOICE',
       invoiceNumber,
@@ -397,10 +477,10 @@ async function finalizeInvoice(user, body) {
         Object.assign(draftDoc, data);
         draftDoc.draftData = undefined;
         invoice = await draftDoc.save();
-        await maybeSaveSavedEntries(user, body);
+        if (!ctx.isStaff) await maybeSaveSavedEntries(user, body, business);
       } else {
         invoice = await Invoice.create(data);
-        await maybeSaveSavedEntries(user, body);
+        if (!ctx.isStaff) await maybeSaveSavedEntries(user, body, business);
       }
       await logAudit({
         actor: user,
@@ -410,7 +490,7 @@ async function finalizeInvoice(user, body) {
         invoiceId: invoice._id,
         invoiceNumber: invoice.invoiceNumber,
         businessId: invoice.businessId,
-        ownerUserId: user._id,
+        ownerUserId: ownerId,
         amountMinor: invoice.grandTotalMinor,
         currencyCode: (invoice.businessSnapshot && invoice.businessSnapshot.currencyCode) || 'NGN',
         before: null,
@@ -421,22 +501,29 @@ async function finalizeInvoice(user, body) {
           documentType: invoice.documentType,
           receiptNumber: invoice.receiptNumber || null,
         },
-        meta: { documentType: invoice.documentType, clientRequestId: body.clientRequestId || '' },
+        meta: {
+          documentType: invoice.documentType,
+          clientRequestId: body.clientRequestId || '',
+          issuedByRole: ctx.role,
+          locationId: location.locationId ? String(location.locationId) : '',
+          locationName: location.locationName || '',
+        },
       });
       return { invoice, created };
     } catch (err) {
       if (err && err.code === 11000 && body.clientRequestId) {
-        const existing = await Invoice.findOne({ userId: user._id, clientRequestId: body.clientRequestId, isDraft: false });
+        const existing = await Invoice.findOne({ userId: ownerId, clientRequestId: body.clientRequestId, isDraft: false });
         if (existing) return { invoice: existing, created: false };
       }
       throw err;
     }
   } finally {
-    await releaseFinalizeLock(user._id, lockId);
+    await releaseFinalizeLock(ownerId, lockId);
   }
 }
 
 async function updateInvoice(user, id, body) {
+  assertOwner(user, 'Only the business owner can edit a finalized receipt.');
   for (let attempt = 0; attempt < CONFLICT_RETRY; attempt += 1) {
     const inv = await findOwnedInvoice(user._id, id);
     if (inv.isDeleted) throw new AppError(404, 'NOT_FOUND', 'We could not find that invoice.');
@@ -525,8 +612,9 @@ async function updateInvoice(user, id, body) {
 /* ------------------------------------------------------------------ */
 
 async function recordPayment(user, id, body) {
+  const ctx = await requireActiveContext(user);
   for (let attempt = 0; attempt < CONFLICT_RETRY; attempt += 1) {
-    const inv = await findOwnedInvoice(user._id, id);
+    const inv = await findAccessibleInvoice(user, id, { ctx });
 
     if (body.clientRequestId) {
       const duplicate = inv.payments.find((p) => p.type === 'payment' && p.clientRequestId === body.clientRequestId);
@@ -592,7 +680,7 @@ async function recordPayment(user, id, body) {
       invoiceId: updated._id,
       invoiceNumber: updated.invoiceNumber,
       businessId: updated.businessId,
-      ownerUserId: user._id,
+      ownerUserId: ctx.ownerId,
       amountMinor,
       currencyCode: (updated.businessSnapshot && updated.businessSnapshot.currencyCode) || 'NGN',
       before,
@@ -611,6 +699,7 @@ async function recordPayment(user, id, body) {
 }
 
 async function reversePayment(user, id, paymentId) {
+  assertOwner(user, 'Only the business owner can undo payments.');
   assertObjectId(paymentId);
   for (let attempt = 0; attempt < CONFLICT_RETRY; attempt += 1) {
     const inv = await findOwnedInvoice(user._id, id);
@@ -684,6 +773,26 @@ async function reversePayment(user, id, paymentId) {
 /* List / stats / misc owner operations                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Compact, frozen design metadata for dashboard grid thumbnails (from the invoice's
+ * businessSnapshot so every card matches the document's original branding/layout even after
+ * the business later changes its profile or template). Small and safe for list responses.
+ */
+function listPreview(snapshot) {
+  const snap = snapshot || {};
+  const t = snap.templateConfig || {};
+  return {
+    businessName: String(snap.businessName || '').slice(0, 160),
+    tagline: String(snap.tagline || '').slice(0, 120),
+    logoUrl: snap.logoUrl || null,
+    layoutStyle: t.layoutStyle || 'classic-booklet',
+    primaryColor: t.primaryColor || '#008751',
+    headerAlignment: t.headerAlignment === 'left' ? 'left' : 'center',
+    showWatermark: t.showWatermark !== false,
+    showBorderGrid: t.showBorderGrid !== false,
+  };
+}
+
 function listItem(doc, currencyCode) {
   return {
     id: String(doc._id),
@@ -705,9 +814,21 @@ function listItem(doc, currencyCode) {
     shareRevoked: !!doc.shareRevoked,
     paymentClaimed: !!doc.paymentClaimedAt,
     lastReminderSentAt: doc.lastReminderSentAt || null,
+    /** Branch/location and internal issuer attribution (owner dashboard / staff workspace). */
+    locationId: doc.locationId ? String(doc.locationId) : null,
+    locationName: doc.locationName || '',
+    issuedBy: doc.issuedBy
+      ? {
+          userId: doc.issuedBy.userId ? String(doc.issuedBy.userId) : null,
+          fullName: doc.issuedBy.fullName || '',
+          role: doc.issuedBy.role || 'owner',
+        }
+      : null,
     finalizedAt: doc.finalizedAt || doc.createdAt,
     currencyCode,
     currencySymbol: currencySymbol(currencyCode),
+    /** Frozen branding/layout summary for the dashboard grid paper thumbnail. */
+    preview: listPreview(doc.businessSnapshot),
   };
 }
 
@@ -743,6 +864,7 @@ async function logSearchMiss(userId, scope, query) {
 
 /** Typo-tolerant suggestions with drop-one-word + similar-in-scope fallback for 0-result searches. */
 async function fallbackSuggestions(user, q, scopeFilter = {}) {
+  const ctx = await requireActiveContext(user);
   let suggestions = await searchSuggestions(user, q);
   if (!suggestions.length) {
     const tokens = String(q || '')
@@ -761,7 +883,18 @@ async function fallbackSuggestions(user, q, scopeFilter = {}) {
   }
   if (!suggestions.length) {
     // Similar in scope: recent documents under the same filters (e.g. same status / trash).
-    const similar = await Invoice.find({ userId: user._id, isDraft: false, ...scopeFilter })
+    const extra = { ...scopeFilter };
+    const isDeleted = extra.isDeleted !== undefined ? extra.isDeleted : false;
+    delete extra.isDeleted;
+    const base = ctx.isStaff
+      ? {
+          businessId: ctx.businessId,
+          locationId: { $in: locationObjectIds(ctx.staffLocationIds) },
+          isDraft: false,
+          isDeleted: false,
+        }
+      : { userId: ctx.ownerId, isDraft: false, isDeleted };
+    const similar = await Invoice.find({ ...base, ...extra })
       .sort({ finalizedAt: -1 })
       .limit(3)
       .select('customer.name invoiceNumber')
@@ -774,27 +907,67 @@ async function fallbackSuggestions(user, q, scopeFilter = {}) {
 }
 
 async function listInvoices(user, query = {}) {
+  const ctx = await requireActiveContext(user);
   const page = Math.max(1, parseInt(query.page || '1', 10) || 1);
   const limit = Math.min(50, Math.max(1, parseInt(query.limit || '20', 10) || 20));
   const trash = query.trash === '1' || query.trash === 'true';
+  if (ctx.isStaff && trash) {
+    throw new AppError(403, 'STAFF_FORBIDDEN', 'Only the business owner can view deleted receipts.');
+  }
   const sortByDue = query.sort === 'due';
-  const baseFilter = { userId: user._id, isDraft: false, isDeleted: trash };
+  const baseFilter = ctx.isStaff
+    ? {
+        businessId: ctx.businessId,
+        locationId: { $in: locationObjectIds(ctx.staffLocationIds) },
+        isDraft: false,
+        isDeleted: false,
+      }
+    : { userId: ctx.ownerId, isDraft: false, isDeleted: trash };
 
   if (query.status && ['UNPAID', 'PARTIAL', 'PAID'].includes(query.status)) {
     baseFilter.status = query.status;
   }
+  if (query.locationId) {
+    const raw = String(query.locationId).trim();
+    if (!mongoose.isValidObjectId(raw)) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Choose a valid location.');
+    }
+    if (ctx.isStaff && !(ctx.staffLocationIds || []).includes(raw)) {
+      throw new AppError(403, 'LOCATION_FORBIDDEN', 'You can only view receipts for your assigned locations.');
+    }
+    baseFilter.locationId = new mongoose.Types.ObjectId(raw);
+  }
+
+  const and = [];
+  if (query.issuedBy) {
+    const raw = String(query.issuedBy).trim();
+    if (raw === 'me') {
+      if (ctx.isStaff) {
+        baseFilter['issuedBy.userId'] = ctx.actor._id;
+      } else {
+        // Legacy invoices (before team attribution) were all issued by the owner.
+        and.push({ $or: [{ 'issuedBy.userId': ctx.ownerId }, { issuedBy: null }] });
+      }
+    } else if (mongoose.isValidObjectId(raw)) {
+      baseFilter['issuedBy.userId'] = new mongoose.Types.ObjectId(raw);
+    } else {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Choose a valid staff member.');
+    }
+  }
+
   const q = query.q ? String(query.q).trim().slice(0, 80) : '';
   if (q) {
     const rx = new RegExp(escapeRegex(q), 'i');
-    baseFilter.$or = [{ 'customer.name': rx }, { invoiceNumber: rx }, { receiptNumber: rx }];
+    and.push({ $or: [{ 'customer.name': rx }, { invoiceNumber: rx }, { receiptNumber: rx }] });
   }
 
+  const filter = and.length ? { $and: [baseFilter, ...and] } : baseFilter;
   const sort = sortByDue ? { dueDate: 1, finalizedAt: -1, _id: -1 } : { finalizedAt: -1, _id: -1 };
   const cursor = !sortByDue ? decodeCursor(query.cursor) : null;
   const listFilter = cursor
     ? {
         $and: [
-          baseFilter,
+          filter,
           {
             $or: [
               { finalizedAt: { $lt: cursor.finalizedAt } },
@@ -803,26 +976,23 @@ async function listInvoices(user, query = {}) {
           },
         ],
       }
-    : baseFilter;
+    : filter;
 
   const docsQuery = Invoice.find(listFilter)
     .sort(sort)
     .limit(limit + 1)
-    .select('-items -payments -businessSnapshot -notes -draftData')
+    // businessSnapshot is kept so list rows can expose the compact frozen preview metadata.
+    .select('-items -payments -notes -draftData')
     .lean();
   if (!cursor) docsQuery.skip((page - 1) * limit);
 
-  const [fetched, total, business] = await Promise.all([
-    docsQuery,
-    Invoice.countDocuments(baseFilter),
-    BusinessProfile.findOne({ userId: user._id }).select('currencyCode').lean(),
-  ]);
+  const [fetched, total] = await Promise.all([docsQuery, Invoice.countDocuments(filter)]);
 
   const hasMore = fetched.length > limit;
   const docs = hasMore ? fetched.slice(0, limit) : fetched;
   const nextCursor = hasMore && !sortByDue && docs.length ? encodeCursor(docs[docs.length - 1]) : null;
 
-  const currencyCode = (business && business.currencyCode) || 'NGN';
+  const currencyCode = (ctx.business && ctx.business.currencyCode) || 'NGN';
   const response = {
     items: docs.map((d) => listItem(d, currencyCode)),
     page,
@@ -838,8 +1008,13 @@ async function listInvoices(user, query = {}) {
   // Never return an empty array without context: tell the client why it is empty and what to do.
   if (!docs.length) {
     if (q) {
-      await logSearchMiss(user._id, 'invoices', q);
-      const suggestions = await fallbackSuggestions(user, q, { isDeleted: trash, ...(baseFilter.status ? { status: baseFilter.status } : {}) });
+      await logSearchMiss(ctx.actor._id, 'invoices', q);
+      const scope = {
+        isDeleted: ctx.isStaff ? false : trash,
+        ...(baseFilter.status ? { status: baseFilter.status } : {}),
+        ...(query.locationId ? { locationId: baseFilter.locationId } : {}),
+      };
+      const suggestions = await fallbackSuggestions(user, q, scope);
       response.meta = {
         reason: 'no_matches',
         next_action: suggestions.length ? 'try_suggestion' : 'clear_search',
@@ -855,10 +1030,12 @@ async function listInvoices(user, query = {}) {
 }
 
 async function getStats(user, month) {
+  const ctx = await requireActiveContext(user);
+  assertOwner(user, 'Only the business owner can view business statistics.');
   const now = new Date();
   const range = monthRangeWAT(isValidMonth(month) ? month : undefined, now);
   const match = {
-    userId: user._id,
+    userId: ctx.ownerId,
     isDraft: false,
     isDeleted: false,
     finalizedAt: { $gte: range.start, $lt: range.end },
@@ -890,9 +1067,9 @@ async function getStats(user, month) {
     unpaid: 0,
   };
 
-  const business = await BusinessProfile.findOne({ userId: user._id }).select('currencyCode').lean();
+  const business = await BusinessProfile.findOne({ userId: ctx.ownerId }).select('currencyCode').lean();
   const currencyCode = (business && business.currencyCode) || 'NGN';
-  const quota = await getQuota(user, now);
+  const quota = await getQuota(ctx.ownerUser, now);
 
   return {
     month: range.month,
@@ -908,6 +1085,7 @@ async function getStats(user, month) {
 }
 
 async function softDeleteInvoice(user, id) {
+  assertOwner(user, 'Only the business owner can delete a receipt.');
   const inv = await findOwnedInvoice(user._id, id);
   inv.isDeleted = true;
   inv.deletedAt = new Date();
@@ -931,6 +1109,7 @@ async function softDeleteInvoice(user, id) {
 }
 
 async function restoreInvoice(user, id) {
+  assertOwner(user, 'Only the business owner can restore a receipt.');
   const inv = await findOwnedInvoice(user._id, id, { includeDeleted: true });
   const wasDeleted = !!inv.isDeleted;
   inv.isDeleted = false;
@@ -957,13 +1136,14 @@ async function restoreInvoice(user, id) {
 }
 
 async function markReminded(user, id) {
-  const inv = await findOwnedInvoice(user._id, id);
+  const inv = await findAccessibleInvoice(user, id);
   inv.lastReminderSentAt = new Date();
   await inv.save();
   return inv;
 }
 
 async function revokeLink(user, id) {
+  assertOwner(user, 'Only the business owner can stop a share link.');
   const inv = await findOwnedInvoice(user._id, id);
   inv.shareRevoked = true;
   await inv.save();
@@ -971,6 +1151,7 @@ async function revokeLink(user, id) {
 }
 
 async function regenerateLink(user, id) {
+  assertOwner(user, 'Only the business owner can regenerate a share link.');
   const inv = await findOwnedInvoice(user._id, id);
   inv.publicSlug = nanoid(10);
   inv.shareRevoked = false;
@@ -1048,6 +1229,10 @@ function publicInvoicePayload(inv, options = {}) {
       logoUrl: snap.logoUrl || null,
       stampOrSignatureUrl: snap.stampOrSignatureUrl || null,
       signature: snap.signature || null,
+      /** Branch/office details frozen at issue time (customer-facing; staff identity stays private). */
+      location: snap.location
+        ? { name: snap.location.name || '', address: snap.location.address || '', phone: snap.location.phone || '' }
+        : null,
       showFooter: options.showFooter !== false,
       templateConfig: {
         layoutStyle: normalizeTemplateId(t.layoutStyle),
@@ -1120,8 +1305,12 @@ function editDistance(a, b) {
 async function searchSuggestions(user, rawQuery) {
   const q = String(rawQuery || '').trim().toLowerCase().slice(0, 60);
   if (!q) return [];
+  const ctx = await requireActiveContext(user);
+  const scope = ctx.isStaff
+    ? { businessId: ctx.businessId, locationId: { $in: locationObjectIds(ctx.staffLocationIds) } }
+    : { userId: ctx.ownerId };
   // Bounded sample of the most recent invoices (never scans/returns the whole history).
-  const recent = await Invoice.find({ userId: user._id, isDraft: false, isDeleted: false })
+  const recent = await Invoice.find({ ...scope, isDraft: false, isDeleted: false })
     .sort({ finalizedAt: -1 })
     .limit(500)
     .select('customer.name invoiceNumber')
@@ -1197,6 +1386,8 @@ module.exports = {
   businessSnapshotFrom,
   cleanCustomer,
   findOwnedInvoice,
+  findAccessibleInvoice,
+  resolveInvoiceLocation,
   upsertDraft,
   getDraft,
   deleteDraft,

@@ -109,6 +109,29 @@ const customerSignatureSchema = new mongoose.Schema(
   { _id: false }
 );
 
+/** Frozen branch/location details shown on receipts issued from a Business location. */
+const locationSnapshotSchema = new mongoose.Schema(
+  {
+    name: { type: String, default: '', maxlength: 80 },
+    address: { type: String, default: '', maxlength: 300 },
+    phone: { type: String, default: '', maxlength: 30 },
+  },
+  { _id: false }
+);
+
+/**
+ * Internal attribution of who issued the receipt (owner or receptionist). Deliberately kept
+ * out of the public payload — customers only see the business/branch details.
+ */
+const issuedBySchema = new mongoose.Schema(
+  {
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    fullName: { type: String, default: '', maxlength: 120 },
+    role: { type: String, enum: ['owner', 'receptionist'], default: 'owner' },
+  },
+  { _id: false }
+);
+
 const businessSnapshotSchema = new mongoose.Schema(
   {
     businessName: { type: String, default: '' },
@@ -122,6 +145,8 @@ const businessSnapshotSchema = new mongoose.Schema(
     stampOrSignatureUrl: { type: String, default: null },
     templateConfig: { type: snapshotTemplateSchema, default: () => ({}) },
     signature: { type: signatureSnapshotSchema, default: null },
+    /** Branch/office details frozen at issue time (null for main-office receipts). */
+    location: { type: locationSnapshotSchema, default: null },
     capturedAt: { type: Date, default: Date.now },
   },
   { _id: false }
@@ -144,6 +169,13 @@ const invoiceSchema = new mongoose.Schema(
     receiptNumber: { type: String },
     publicSlug: { type: String },
     shareRevoked: { type: Boolean, default: false },
+
+    /** Branch/location this receipt was issued from (Business plan staff & locations). */
+    locationId: { type: mongoose.Schema.Types.ObjectId, default: null },
+    /** Denormalised location name for fast list/filter/CSV (full details live in businessSnapshot.location). */
+    locationName: { type: String, default: '', maxlength: 120 },
+    /** Internal only: who issued the receipt (owner or receptionist). Never exposed publicly. */
+    issuedBy: { type: issuedBySchema, default: null },
 
     customer: { type: customerSchema, default: () => ({ name: '' }) },
     issueDate: { type: String, default: () => todayWAT() },
@@ -208,6 +240,10 @@ invoiceSchema.index({ isDraft: 1, isDeleted: 1, shareRevoked: 1, status: 1, dueD
 invoiceSchema.index({ userId: 1, status: 1 });
 invoiceSchema.index({ userId: 1, dueDate: 1 });
 invoiceSchema.index({ userId: 1, isDraft: 1, finalizedAt: 1 });
+// Team / multi-location lists: staff are scoped to businessId + their assigned location ids.
+// Owner dashboards filter by location and issuedBy within the owner's userId scope.
+invoiceSchema.index({ businessId: 1, locationId: 1, isDeleted: 1, finalizedAt: -1 });
+invoiceSchema.index({ businessId: 1, 'issuedBy.userId': 1, isDeleted: 1, finalizedAt: -1 });
 // Buyer wallet ("My receipts"): cross-seller lookup by the buyer's verified phone / verified email / explicit saves.
 invoiceSchema.index({ 'customer.phone': 1, isDraft: 1, isDeleted: 1, finalizedAt: -1 });
 invoiceSchema.index({ 'customer.email': 1, isDraft: 1, isDeleted: 1, finalizedAt: -1 });

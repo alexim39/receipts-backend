@@ -1,6 +1,6 @@
 const express = require('express');
 const { z } = require('zod');
-const { requireAuth } = require('../middleware/auth');
+const { requireAuth, requireOwner } = require('../middleware/auth');
 const { validate } = require('../middleware/validate');
 const { moneyLimiter } = require('../middleware/rateLimit');
 const { idempotency } = require('../middleware/idempotency');
@@ -17,6 +17,7 @@ const router = express.Router();
 router.get(
   '/quotes',
   requireAuth,
+  requireOwner,
   asyncHandler(async (req, res) => {
     const period = req.query.period === 'annual' ? 'annual' : 'monthly';
     res.json(quotesForPeriod(req.user, period));
@@ -32,6 +33,7 @@ const upgradeSchema = z.object({
 router.post(
   '/upgrade',
   requireAuth,
+  requireOwner,
   moneyLimiter,
   validate({ body: upgradeSchema }),
   idempotency(),
@@ -45,6 +47,7 @@ router.post(
 router.get(
   '/verify/:reference',
   requireAuth,
+  requireOwner,
   asyncHandler(async (req, res) => {
     const result = await verifyUpgrade(req.user, req.params.reference);
     res.json({ user: safeUser(result.user), order: result.order || null });
@@ -56,6 +59,7 @@ router.get(
 router.post(
   '/trial',
   requireAuth,
+  requireOwner,
   asyncHandler(async (req, res) => {
     const started = await startTrialIfEligible(req.user);
     await expireIfNeeded(req.user);
@@ -67,6 +71,7 @@ router.post(
 router.post(
   '/dev-upgrade',
   requireAuth,
+  requireOwner,
   asyncHandler(async (req, res) => {
     if (isProd()) throw new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.');
     const user = await activatePlan(req.user, 'pro', { period: 'monthly' });
@@ -78,6 +83,7 @@ router.post(
 router.post(
   '/dev-set-plan',
   requireAuth,
+  requireOwner,
   asyncHandler(async (req, res) => {
     if (isProd()) throw new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.');
     const body = req.body || {};

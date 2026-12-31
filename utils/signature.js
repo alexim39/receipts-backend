@@ -59,10 +59,27 @@ function buildCustomerSignatureRef(invoiceNumber, displayName, signedAt) {
   return `CS-${sha8([invoiceNumber || '', displayName || '', at.toISOString()])}`;
 }
 
-/** Business JSON with resolved signature defaults (for the owner's APIs). */
-function businessJson(user, business) {
+/**
+ * Business JSON with resolved signature defaults (for the owner's / staff APIs).
+ * `options.locationIds` restricts `locations` to the staff member's assigned branches.
+ */
+function businessJson(user, business, options = {}) {
   const obj = business && typeof business.toJSON === 'function' ? business.toJSON() : { ...(business || {}) };
   obj.signatureConfig = defaultsFor(user, business);
+  let locations = (Array.isArray(business && business.locations) ? business.locations : []).map((loc) => {
+    const raw = typeof loc.toObject === 'function' ? loc.toObject() : loc;
+    return {
+      id: String(raw._id),
+      name: raw.name || '',
+      address: raw.address || '',
+      phone: raw.phone || '',
+    };
+  });
+  if (Array.isArray(options.locationIds)) {
+    const allowed = new Set(options.locationIds.map(String));
+    locations = locations.filter((loc) => allowed.has(loc.id));
+  }
+  obj.locations = locations;
   return obj;
 }
 
