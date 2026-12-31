@@ -35,6 +35,7 @@ const STARTER_FEATURES = [
   'All free tier features',
   'Up to 50 invoices or receipts each month',
   'Share by SMS too',
+  'Your custom logo, stamp or signature image',
   'Automatic payment reminders by email & SMS',
   'Online payments on invoice links (1.25% fee)',
 ];
@@ -89,7 +90,7 @@ const PLAN_DEFS = {
     monthlyInvoiceLimit: 50,
     features: STARTER_FEATURES,
     entitlements: {
-      customBranding: false,
+      customBranding: true,
       smsSharing: true,
       automatedReminders: true,
       hideFooter: false,
@@ -219,7 +220,8 @@ function resolveEntitlements(user, now = new Date()) {
     planName: trialActive ? `${def.name} trial` : def.name,
     isPaid: paidActive,
     isTrial: trialActive,
-    // `isPro` = custom-branding tier (Pro/Business, or an active Pro trial). Starter is NOT isPro.
+    // `isPro` = no-footer / priority-support tier (Pro/Business, or an active Pro trial).
+    // Starter is NOT isPro (the referral footer stays), but customBranding is included from Starter up.
     isPro: effectivePlan === 'pro' || effectivePlan === 'business',
     planPeriod: (user && user.planPeriod) || 'monthly',
     limits: {

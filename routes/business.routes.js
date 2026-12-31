@@ -189,21 +189,22 @@ router.put(
     const body = req.body;
     let business = await BusinessProfile.findOne({ userId: req.user._id });
 
-    // Pro gating: adding/changing a custom logo or stamp/signature on non-Pro plans is rejected.
-    // Existing Pro uploads are preserved unchanged if the account later downgrades.
+    // Custom-branding gating: adding/changing a custom logo or stamp/signature on Free is rejected
+    // (Starter and above, or an active Pro trial, are allowed). Existing uploads are preserved
+    // unchanged if the account later downgrades to Free.
     if (!canUse(req.user, 'customBranding')) {
       const existingLogo = business ? business.logoUrl || null : null;
       const incomingLogo = body.logoUrl !== undefined ? body.logoUrl : existingLogo;
       if (incomingLogo && incomingLogo !== existingLogo) {
-        throw new AppError(403, 'PRO_FEATURE', 'Custom logo is a Pro feature. Upgrade to Pro to add yours.', {
-          meta: { feature: 'logo', requiredPlan: 'pro' },
+        throw new AppError(403, 'PRO_FEATURE', 'Custom logo is available on the Starter plan and above. Upgrade to add yours.', {
+          meta: { feature: 'logo', requiredPlan: 'starter' },
         });
       }
       const existingStamp = business ? business.stampOrSignatureUrl || null : null;
       const incomingStamp = body.stampOrSignatureUrl !== undefined ? body.stampOrSignatureUrl : existingStamp;
       if (incomingStamp && incomingStamp !== existingStamp) {
-        throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is a Pro feature. Upgrade to Pro to add yours.', {
-          meta: { feature: 'stamp', requiredPlan: 'pro' },
+        throw new AppError(403, 'PRO_FEATURE', 'Custom stamp or signature is available on the Starter plan and above. Upgrade to add yours.', {
+          meta: { feature: 'stamp', requiredPlan: 'starter' },
         });
       }
     }
@@ -338,9 +339,9 @@ router.post(
     if (!canUse(req.user, 'customBranding')) {
       const message =
         kind === 'logo'
-          ? 'Custom logo is a Pro feature. Upgrade to Pro to add yours.'
-          : 'Custom stamp or signature is a Pro feature. Upgrade to Pro to add yours.';
-      throw new AppError(403, 'PRO_FEATURE', message, { meta: { feature: kind, requiredPlan: 'pro' } });
+          ? 'Custom logo is available on the Starter plan and above. Upgrade to add yours.'
+          : 'Custom stamp or signature is available on the Starter plan and above. Upgrade to add yours.';
+      throw new AppError(403, 'PRO_FEATURE', message, { meta: { feature: kind, requiredPlan: 'starter' } });
     }
 
     const match = /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl).trim());

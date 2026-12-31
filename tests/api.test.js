@@ -1595,22 +1595,36 @@ describe('Pricing tiers & 14-day Pro trial', () => {
     expect(retryTrial.body.started).toBe(false);
     expect(retryTrial.body.user.entitlements.isTrial).toBe(false);
 
-    // Starter: 50 invoices, SMS + reminders, but no custom branding and footer stays.
+    // Starter: 50 invoices, SMS + reminders, and custom logo/stamp branding — the footer stays.
     const starter = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'starter' });
     expect(starter.status).toBe(200);
     expect(starter.body.user.entitlements.effectivePlan).toBe('starter');
     expect(starter.body.user.entitlements.limits.monthlyInvoices).toBe(50);
     expect(starter.body.user.entitlements.features.smsSharing).toBe(true);
     expect(starter.body.user.entitlements.features.automatedReminders).toBe(true);
-    expect(starter.body.user.entitlements.features.customBranding).toBe(false);
+    expect(starter.body.user.entitlements.features.customBranding).toBe(true);
     const starterLogo = await api()
       .post('/api/v1/business/media')
       .set(auth(u.token))
       .send({ kind: 'logo', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
-    expect(starterLogo.status).toBe(403);
-    expect(starterLogo.body.error.code).toBe('PRO_FEATURE');
+    expect(starterLogo.status).toBe(201);
+    expect(starterLogo.body.url).toMatch(/^\/uploads\/[a-f0-9-]+\.webp$/);
+    const starterStamp = await api()
+      .post('/api/v1/business/media')
+      .set(auth(u.token))
+      .send({ kind: 'stamp', dataUrl: `data:image/png;base64,${TINY_PNG_BASE64}` });
+    expect(starterStamp.status).toBe(201);
+    const starterSaved = await api()
+      .put('/api/v1/business')
+      .set(auth(u.token))
+      .send(businessPayload({ logoUrl: starterLogo.body.url, stampOrSignatureUrl: starterStamp.body.url }));
+    expect(starterSaved.status).toBe(200);
+    expect(starterSaved.body.business.logoUrl).toBe(starterLogo.body.url);
+    expect(starterSaved.body.business.stampOrSignatureUrl).toBe(starterStamp.body.url);
     const pubStarter = await api().get(`/api/v1/public/invoices/${slug}`);
     expect(pubStarter.body.business.showFooter).toBe(true);
+    expect(pubStarter.body.business.logoUrl).toBe(starterLogo.body.url);
+    expect(pubStarter.body.business.stampOrSignatureUrl).toBe(starterStamp.body.url);
 
     // Pro: custom branding works and the footer hides.
     const pro = await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'pro' });

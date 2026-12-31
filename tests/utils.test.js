@@ -491,8 +491,9 @@ describe('Plan entitlements, tiers & trial', () => {
     expect(starter.effectivePlan).toBe('starter');
     expect(starter.isPro).toBe(false);
     expect(starter.limits.monthlyInvoices).toBe(50);
-    expect(starter.features).toMatchObject({ smsSharing: true, automatedReminders: true, customBranding: false, hideFooter: false, csvExport: false });
+    expect(starter.features).toMatchObject({ smsSharing: true, automatedReminders: true, customBranding: true, hideFooter: false, csvExport: false });
     expect(starter.limits.reminderSmsPerMonth).toBe(30);
+    expect(entitlements.publicTier('starter').features.some((f) => /custom logo, stamp or signature/i.test(f))).toBe(true);
 
     const pro = entitlements.resolveEntitlements({ plan: 'pro', planRenewsAt: future }, now);
     expect(pro.isPro).toBe(true);
