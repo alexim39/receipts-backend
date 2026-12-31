@@ -2177,6 +2177,113 @@ describe('Admin API & admin app', () => {
     const robots = await api().get('/robots.txt');
     expect(robots.text).toContain('Disallow: /admin');
   });
+
+  it('tracks PWA download/install events and reports app install metrics to admins', async () => {
+    const plain = await registerAndVerify({ fullName: 'Install Analytics User' });
+    const denied = await api().get('/api/v1/admin/app-installs').set(auth(plain.token));
+    expect(denied.status).toBe(403);
+
+    const prevAdmins = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = `${prevAdmins || ''},app-stats-admin@example.com`;
+    let admin;
+    try {
+      admin = await registerAndVerify({ email: 'app-stats-admin@example.com', fullName: 'App Stats Admin' });
+    } finally {
+      process.env.ADMIN_EMAILS = prevAdmins;
+    }
+    expect(admin.user.isAdmin).toBe(true);
+
+    const postEvent = (body, token = null) => {
+      const req = api().post('/api/v1/public/app-events');
+      if (token) req.set(auth(token));
+      return req.send(body);
+    };
+
+    // Device A (Android): clicks Download, opens guide, accepts prompt, installs and launches.
+    const devA = 'device-android-aaaa-1111';
+    const clickA = await postEvent({ event: 'download_click', deviceId: devA, platform: 'android', source: 'banner', path: '/dashboard?x=1' });
+    expect(clickA.status).toBe(200);
+    expect(clickA.body.recorded).toBe(true);
+    const dupClickA = await postEvent({ event: 'download_click', deviceId: devA, platform: 'android', source: 'banner' });
+    expect(dupClickA.status).toBe(200);
+    expect(dupClickA.body.recorded).toBe(false); // deduped per device × event × WAT day
+    expect((await postEvent({ event: 'guide_open', deviceId: devA, platform: 'android', source: 'banner' })).body.recorded).toBe(true);
+    expect((await postEvent({ event: 'prompt_accepted', deviceId: devA, platform: 'android', source: 'banner' })).body.recorded).toBe(true);
+    expect((await postEvent({ event: 'installed', deviceId: devA, platform: 'android', source: 'banner' })).body.recorded).toBe(true);
+    expect((await postEvent({ event: 'installed', deviceId: devA, platform: 'android', source: 'banner' })).body.recorded).toBe(false);
+    expect((await postEvent({ event: 'standalone_launch', deviceId: devA, platform: 'android', source: 'app_launch', path: '/dashboard' })).body.recorded).toBe(true);
+
+    // Device B (iPhone/Safari): no install event API — first standalone launch confirms the install.
+    const devB = 'device-iphone-bbbb-2222';
+    expect((await postEvent({ event: 'download_click', deviceId: devB, platform: 'ios', source: 'hero' })).body.recorded).toBe(true);
+    expect((await postEvent({ event: 'guide_open', deviceId: devB, platform: 'ios', source: 'hero' })).body.recorded).toBe(true);
+    expect((await postEvent({ event: 'standalone_launch', deviceId: devB, platform: 'ios', source: 'app_launch' })).body.recorded).toBe(true);
+
+    // Device C (desktop Chrome): clicked Download, dismissed the native prompt, did not install.
+    const devC = 'device-desktop-cccc-3333';
+    expect((await postEvent({ event: 'download_click', deviceId: devC, platform: 'desktop-chromium', source: 'topbar' })).body.recorded).toBe(true);
+    expect((await postEvent({ event: 'prompt_dismissed', deviceId: devC, platform: 'desktop-chromium', source: 'topbar' })).body.recorded).toBe(true);
+
+    // Device D (signed in): events are linked to the user account.
+    const devD = 'device-member-dddd-4444';
+    expect((await postEvent({ event: 'download_click', deviceId: devD, platform: 'desktop-chromium', source: 'account' }, plain.token)).body.recorded).toBe(true);
+    expect((await postEvent({ event: 'installed', deviceId: devD, platform: 'desktop-chromium', source: 'account' }, plain.token)).body.recorded).toBe(true);
+
+    // Device E: an older install launched without clicking our Download button (e.g. browser-menu install).
+    const devE = 'device-tablet-eeee-5555';
+    expect((await postEvent({ event: 'standalone_launch', deviceId: devE, platform: 'android', source: 'app_launch' })).body.recorded).toBe(true);
+
+    // Best-effort: invalid payloads never fail a page.
+    expect((await postEvent({ event: 'not_an_event', deviceId: devA })).body.recorded).toBe(false);
+    expect((await postEvent({ event: 'download_click', deviceId: 'bad id' })).body.recorded).toBe(false);
+
+    const stats = await api().get('/api/v1/admin/app-installs').query({ days: 30 }).set(auth(admin.token));
+    expect(stats.status).toBe(200);
+    const s = stats.body.summary;
+    expect(s.downloads).toMatchObject({ total: 4, uniqueDevices: 4 });
+    expect(s.installs).toMatchObject({ total: 4, today: 4, last7d: 4, last30d: 4, uniqueDevices: 4 });
+    expect(s.standaloneLaunches).toMatchObject({ total: 3, uniqueDevices: 3 });
+    expect(s.prompts).toMatchObject({ accepted: 1, dismissed: 1, acceptRate: 50 });
+    expect(s.guideOpens).toMatchObject({ total: 2, uniqueDevices: 2 });
+    expect(s.convertedDevices).toBe(3);
+    // 3 download devices installed (A, B, D) / 4 unique download devices — device E installed without a click, so ≤ 100%.
+    expect(s.installRate).toBe(75);
+    expect(stats.body.daily).toHaveLength(30);
+    const dailySum = stats.body.daily.reduce(
+      (acc, d) => ({
+        clicks: acc.clicks + d.downloadClicks,
+        installs: acc.installs + d.installs,
+        launches: acc.launches + d.standaloneLaunches,
+      }),
+      { clicks: 0, installs: 0, launches: 0 }
+    );
+    expect(dailySum).toEqual({ clicks: 4, installs: 4, launches: 3 });
+
+    const android = stats.body.byPlatform.find((p) => p.platform === 'android');
+    expect(android).toMatchObject({ downloadClicks: 1, guideOpens: 1, promptAccepted: 1, installed: 1, standaloneLaunches: 2, uniqueDevices: 2 });
+    const ios = stats.body.byPlatform.find((p) => p.platform === 'ios');
+    expect(ios).toMatchObject({ downloadClicks: 1, guideOpens: 1, standaloneLaunches: 1, uniqueDevices: 1 });
+    const desktop = stats.body.byPlatform.find((p) => p.platform === 'desktop-chromium');
+    expect(desktop).toMatchObject({ downloadClicks: 2, promptDismissed: 1, installed: 1, uniqueDevices: 2 });
+
+    // Recent events are newest-first, keep account linkage and never store IP/UA or raw query strings.
+    const signedInEvent = stats.body.recentEvents.find((e) => e.event === 'installed' && e.userId === plain.user.id);
+    expect(signedInEvent).toBeTruthy();
+    expect(signedInEvent.userName).toBe('Install Analytics User');
+    expect(signedInEvent.platform).toBe('desktop-chromium');
+    const guestEvent = stats.body.recentEvents.find((e) => e.event === 'installed' && !e.userId);
+    expect(guestEvent).toBeTruthy();
+    const clickEvent = stats.body.recentEvents.find((e) => e.event === 'download_click' && e.path === '/dashboard');
+    expect(clickEvent).toBeTruthy(); // query string stripped by the backend
+    expect(JSON.stringify(stats.body)).not.toContain('x=1');
+
+    // The overview card receives the same rollup.
+    const overview = await api().get('/api/v1/admin/overview').set(auth(admin.token));
+    expect(overview.status).toBe(200);
+    expect(overview.body.appInstalls.installs.total).toBe(4);
+    expect(overview.body.appInstalls.downloads.total).toBe(4);
+    expect(overview.body.appInstalls.installRate).toBe(75);
+  });
 });
 
 describe('Signup attribution & referral links', () => {

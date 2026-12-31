@@ -3,7 +3,8 @@ const { z } = require('zod');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
 const { validate } = require('../middleware/validate');
-const { pdfLimiter } = require('../middleware/rateLimit');
+const { pdfLimiter, publicLimiter } = require('../middleware/rateLimit');
+const { optionalAuth } = require('../middleware/auth');
 const pdfService = require('../services/pdf.service');
 const { pricingPayload } = require('../services/plan.service');
 const { paystackConfigured } = require('../services/payment.service');
@@ -12,6 +13,7 @@ const User = require('../models/User');
 const { getPublicState, publicInvoicePayload, claimPayment, signCustomerInvoice } = require('../services/invoice.service');
 const onlinePayments = require('../services/onlinePayment.service');
 const { recordVisit } = require('../services/visit.service');
+const { recordAppEvent } = require('../services/appInstall.service');
 
 const router = express.Router();
 
@@ -157,6 +159,29 @@ router.post(
   asyncHandler(async (req, res) => {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     const result = await recordVisit({ attribution: body.attribution, visitorId: body.visitorId });
+    res.json({ recorded: !!result.recorded });
+  })
+);
+
+/* POST /api/v1/public/app-events - PWA download/install analytics from the frontend.
+ * Body: { event, deviceId, platform?, source?, path? }
+ * Best-effort analytics: always answers 200 { recorded: boolean } and never fails a page.
+ * Deduped per device × event × WAT day (the `installed` event is once per device ever).
+ * No IP address or user agent is stored; signed-in users are linked via the optional Bearer token. */
+router.post(
+  '/app-events',
+  publicLimiter,
+  optionalAuth,
+  asyncHandler(async (req, res) => {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const result = await recordAppEvent({
+      event: body.event,
+      deviceId: body.deviceId,
+      platform: body.platform,
+      source: body.source,
+      path: body.path,
+      userId: req.user ? req.user._id : null,
+    });
     res.json({ recorded: !!result.recorded });
   })
 );

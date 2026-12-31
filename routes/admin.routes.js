@@ -21,6 +21,7 @@ const { smsStatus } = require('../utils/sms');
 const { smtpConfigured } = require('../utils/emailService');
 const { paystackConfigured } = require('../services/payment.service');
 const { isCloudinaryEnabled } = require('../utils/storage');
+const { getInstallStats } = require('../services/appInstall.service');
 
 const router = express.Router();
 router.use(requireAdmin);
@@ -438,6 +439,18 @@ router.get(
       .lean();
     const bizByUser = new Map(recentBiz.map((b) => [String(b.userId), b.businessName]));
 
+    // App download/install analytics rollup for the overview card (full breakdown at /admin/app-installs).
+    const installStats = await getInstallStats({ now, recentLimit: 0 });
+    const appInstalls = {
+      installs: installStats.summary.installs,
+      downloads: installStats.summary.downloads,
+      standaloneLaunches: installStats.summary.standaloneLaunches,
+      guideOpens: installStats.summary.guideOpens,
+      prompts: installStats.summary.prompts,
+      uniqueDevices: installStats.summary.uniqueDevices,
+      installRate: installStats.summary.installRate,
+    };
+
     res.json({
       generatedAt: now.toISOString(),
       users: {
@@ -469,6 +482,7 @@ router.get(
       },
       paymentsByMethod: Object.values(paymentsByMethodMap),
       onlinePayments: onlineSummary,
+      appInstalls,
       reminders: {
         email30d: (reminderAgg.find((r) => r._id.channel === 'email') || {}).sent || 0,
         sms30d: (reminderAgg.find((r) => r._id.channel === 'sms') || {}).sent || 0,
@@ -492,6 +506,15 @@ router.get(
         createdAt: a.createdAt,
       })),
     });
+  })
+);
+
+/* GET /api/v1/admin/app-installs?days=30 - PWA download/install statistics for the admin console. */
+router.get(
+  '/app-installs',
+  asyncHandler(async (req, res) => {
+    const stats = await getInstallStats({ days: req.query.days });
+    res.json(stats);
   })
 );
 
