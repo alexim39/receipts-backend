@@ -5,9 +5,19 @@ const { AppError } = require('../utils/AppError');
 const { safeUser } = require('../utils/user');
 const { isProd, PAID_PLAN_IDS } = require('../utils/constants');
 const { initializeUpgrade, verifyUpgrade } = require('../services/payment.service');
-const { activatePlan, startTrialIfEligible, expireIfNeeded } = require('../services/plan.service');
+const { activatePlan, startTrialIfEligible, expireIfNeeded, quotesForPeriod } = require('../services/plan.service');
 
 const router = express.Router();
+
+/* GET /api/v1/payments/quotes?period=monthly|annual — transparent upgrade/extension quote per paid tier */
+router.get(
+  '/quotes',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const period = req.query.period === 'annual' ? 'annual' : 'monthly';
+    res.json(quotesForPeriod(req.user, period));
+  })
+);
 
 /* POST /api/v1/payments/upgrade  { tier?, period? } — defaults to Pro monthly */
 router.post(
@@ -24,8 +34,8 @@ router.get(
   '/verify/:reference',
   requireAuth,
   asyncHandler(async (req, res) => {
-    const user = await verifyUpgrade(req.user, req.params.reference);
-    res.json({ user: safeUser(user) });
+    const result = await verifyUpgrade(req.user, req.params.reference);
+    res.json({ user: safeUser(result.user), order: result.order || null });
   })
 );
 

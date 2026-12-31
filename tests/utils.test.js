@@ -12,6 +12,7 @@ import dates from '../utils/dates.js';
 import og from '../utils/ogMeta.js';
 import sms from '../utils/sms.js';
 import entitlements from '../services/entitlements.js';
+import planService from '../services/plan.service.js';
 import templates from '../utils/templates.js';
 import invoiceService from '../services/invoice.service.js';
 import constants from '../utils/constants.js';
@@ -653,6 +654,172 @@ describe('Plan entitlements, tiers & trial', () => {
     const baseInv = { _id: 'inv1', updatedAt: new Date('2026-12-30T00:00:00Z'), businessSnapshot: { templateConfig: { layoutStyle: 'classic-booklet' } } };
     const premiumInv = { ...baseInv, businessSnapshot: { templateConfig: { layoutStyle: 'noir-prestige' } } };
     expect(pdf.pdfCacheKey(premiumInv)).not.toBe(pdf.pdfCacheKey(baseInv));
+  });
+
+  it('quotes fair plan changes: prorated unused-time credit, extensions, blocked downshifts, trials', () => {
+    const now = new Date('2026-01-01T12:00:00Z');
+    const starter = (daysLeft) => ({
+      plan: 'starter',
+      planPeriod: 'monthly',
+      planRenewsAt: new Date(now.getTime() + daysLeft * DAY),
+      trialUsedAt: true,
+      trialEndsAt: null,
+    });
+
+    // Starter monthly with 20 days of 30 left → ₦666.67 credit; Pro monthly ₦2,500 − credit = ₦1,833.33 today.
+    const proQuote = planService.quotePlanChange(starter(20), { tier: 'pro', period: 'monthly' }, now);
+    expect(proQuote).toMatchObject({
+      tier: 'pro',
+      period: 'monthly',
+      allowed: true,
+      changeType: 'upgrade',
+      listPriceMinor: 250000,
+      creditMinor: 66667,
+      amountDueMinor: 183333,
+      creditDays: 0,
+      fromTier: 'starter',
+      fromPeriod: 'monthly',
+      remainingDays: 20,
+    });
+    expect(proQuote.startsAt.getTime()).toBe(now.getTime());
+    expect(proQuote.renewsAt.getTime()).toBe(now.getTime() + 30 * DAY);
+    expect(proQuote.reason).toMatch(/credited toward Pro/i);
+
+    // Business monthly from Starter monthly with 20 days left: 2500→7500, credit ₦666.67, pay ₦6,833.33.
+    const bizQuote = planService.quotePlanChange(starter(20), { tier: 'business', period: 'monthly' }, now);
+    expect(bizQuote).toMatchObject({ allowed: true, changeType: 'upgrade', listPriceMinor: 750000, creditMinor: 66667, amountDueMinor: 683333 });
+    expect(bizQuote.renewsAt.getTime()).toBe(now.getTime() + 30 * DAY);
+
+    // Same tier monthly → annual: applies unused monthly credit to the annual price, renews 365 days from now.
+    const annualQuote = planService.quotePlanChange(starter(20), { tier: 'starter', period: 'annual' }, now);
+    expect(annualQuote).toMatchObject({ allowed: true, changeType: 'period_upgrade', listPriceMinor: 1000000, creditMinor: 66667, amountDueMinor: 933333 });
+    expect(annualQuote.renewsAt.getTime()).toBe(now.getTime() + 365 * DAY);
+
+    // Same tier + same period = extension: full price, no credit, added from the current renewal date.
+    const extendQuote = planService.quotePlanChange(starter(10), { tier: 'starter', period: 'monthly' }, now);
+    expect(extendQuote).toMatchObject({ allowed: true, changeType: 'extend', amountDueMinor: 100000, creditMinor: 0 });
+    expect(extendQuote.startsAt.getTime()).toBe(now.getTime() + 10 * DAY);
+    expect(extendQuote.renewsAt.getTime()).toBe(now.getTime() + 40 * DAY);
+    expect(extendQuote.actionLabel).toMatch(/Extend Starter \+30 days/);
+
+    // Pro monthly 20 days left → Business monthly: credit = 250000 × 20/30 = 166667, pay 583333.
+    const pro = { plan: 'pro', planPeriod: 'monthly', planRenewsAt: new Date(now.getTime() + 20 * DAY), trialUsedAt: true };
+    const upgradeToBiz = planService.quotePlanChange(pro, { tier: 'business', period: 'monthly' }, now);
+    expect(upgradeToBiz).toMatchObject({ allowed: true, changeType: 'upgrade', creditMinor: 166667, amountDueMinor: 583333 });
+
+    // Credit larger than the new plan price: ₦0 today, full credit converts into whole days on the new plan.
+    const starterAnnual = { plan: 'starter', planPeriod: 'annual', planRenewsAt: new Date(now.getTime() + 300 * DAY), trialUsedAt: true };
+    const covered = planService.quotePlanChange(starterAnnual, { tier: 'pro', period: 'monthly' }, now);
+    expect(covered).toMatchObject({ allowed: true, changeType: 'upgrade', listPriceMinor: 250000, creditMinor: 821918, amountDueMinor: 0, creditDays: 98 });
+    expect(covered.renewsAt.getTime()).toBeGreaterThan(now.getTime() + 98 * DAY);
+    expect(covered.renewsAt.getTime()).toBeLessThan(now.getTime() + 99 * DAY);
+
+    // Downshifts are blocked mid-cycle so prepaid time is never forfeited.
+    const downgrade = planService.quotePlanChange(pro, { tier: 'starter', period: 'monthly' }, now);
+    expect(downgrade.allowed).toBe(false);
+    expect(downgrade.changeType).toBe('blocked');
+    expect(downgrade.startsAt).toBeNull();
+    expect(downgrade.blockedReason).toMatch(/Downgrades are available when your current plan ends/i);
+
+    const proAnnual = { plan: 'pro', planPeriod: 'annual', planRenewsAt: new Date(now.getTime() + 200 * DAY), trialUsedAt: true };
+    const annualToMonthly = planService.quotePlanChange(proAnnual, { tier: 'pro', period: 'monthly' }, now);
+    expect(annualToMonthly.allowed).toBe(false);
+    expect(annualToMonthly.changeType).toBe('blocked');
+    expect(annualToMonthly.blockedReason).toMatch(/annual plan ends/i);
+    // ...but a higher tier is allowed from Pro annual, with credit.
+    const annualToBiz = planService.quotePlanChange(proAnnual, { tier: 'business', period: 'monthly' }, now);
+    expect(annualToBiz.allowed).toBe(true);
+    expect(annualToBiz.creditMinor).toBe(Math.round(2500000 * (200 / 365))); // ₦13,698.63 credit
+    expect(annualToBiz.amountDueMinor).toBe(Math.max(0, 750000 - annualToBiz.creditMinor)); // credit covers Business monthly
+    expect(annualToBiz.amountDueMinor).toBe(0);
+    expect(annualToBiz.creditDays).toBeGreaterThan(0);
+
+    // Free trial: full price, paid plan starts after the trial ends (trial days stay free).
+    const trialUser = { plan: 'free', planPeriod: 'monthly', planRenewsAt: null, trialUsedAt: true, trialEndsAt: new Date(now.getTime() + 10 * DAY) };
+    const trialQuote = planService.quotePlanChange(trialUser, { tier: 'pro', period: 'monthly' }, now);
+    expect(trialQuote).toMatchObject({ allowed: true, changeType: 'new', amountDueMinor: 250000, creditMinor: 0, preserveTrial: true });
+    expect(trialQuote.startsAt.getTime()).toBe(now.getTime() + 10 * DAY);
+    expect(trialQuote.renewsAt.getTime()).toBe(now.getTime() + 40 * DAY);
+    expect(trialQuote.reason).toMatch(/trial days stay free/i);
+
+    // Free (expired trial): full price, starts now.
+    const freeUser = { plan: 'free', planPeriod: 'monthly', planRenewsAt: null, trialUsedAt: true, trialEndsAt: new Date(now.getTime() - DAY) };
+    const freeQuote = planService.quotePlanChange(freeUser, { tier: 'starter', period: 'monthly' }, now);
+    expect(freeQuote).toMatchObject({ allowed: true, changeType: 'new', amountDueMinor: 100000, creditMinor: 0, preserveTrial: false });
+    expect(freeQuote.renewsAt.getTime()).toBe(now.getTime() + 30 * DAY);
+
+    // Legacy paid plan with no expiry: treated as a fresh full-price purchase (no unused-time credit).
+    const legacyPro = { plan: 'pro', planPeriod: 'monthly', planRenewsAt: null, trialUsedAt: true };
+    const legacyQuote = planService.quotePlanChange(legacyPro, { tier: 'business', period: 'monthly' }, now);
+    expect(legacyQuote).toMatchObject({ allowed: true, changeType: 'new', amountDueMinor: 750000, creditMinor: 0 });
+
+    // quotesForPeriod returns all three paid tiers.
+    const all = planService.quotesForPeriod(starter(20), 'monthly', now);
+    expect(all.period).toBe('monthly');
+    expect(Object.keys(all.quotes).sort()).toEqual(['business', 'pro', 'starter']);
+    expect(all.quotes.pro.amountDueMinor).toBe(183333);
+  });
+
+  it('applies frozen plan-order snapshots fairly (upgrade, extend, credit-covered, trial, new)', async () => {
+    const now = new Date('2026-01-01T12:00:00Z');
+    const makeUser = (overrides = {}) => ({
+      plan: 'starter',
+      planPeriod: 'monthly',
+      planRenewsAt: new Date(now.getTime() + 10 * DAY),
+      save: async function save() { this.saved = true; return this; },
+      ...overrides,
+    });
+
+    // Upgrade with amount due > 0: new plan starts now for a full period.
+    const u1 = makeUser();
+    await planService.applyPlanOrder(
+      u1,
+      { changeType: 'upgrade', toTier: 'pro', toPeriod: 'monthly', listPriceMinor: 250000, creditMinor: 33333, amountDueMinor: 216667, periodDays: 30 },
+      now
+    );
+    expect(u1.plan).toBe('pro');
+    expect(u1.planPeriod).toBe('monthly');
+    expect(u1.planRenewsAt.getTime()).toBe(now.getTime() + 30 * DAY);
+    expect(u1.saved).toBe(true);
+
+    // Extend: adds the period on top of the existing renewal (and current renewal if later).
+    const u2 = makeUser({ plan: 'pro', planRenewsAt: new Date(now.getTime() + 20 * DAY) });
+    await planService.applyPlanOrder(
+      u2,
+      { changeType: 'extend', toTier: 'pro', toPeriod: 'monthly', listPriceMinor: 250000, creditMinor: 0, amountDueMinor: 250000, periodDays: 30, fromRenewsAt: new Date(now.getTime() + 10 * DAY) },
+      now
+    );
+    expect(u2.planRenewsAt.getTime()).toBe(now.getTime() + 50 * DAY);
+
+    // Credit covers the new plan fully: ₦0 today, credit converts to days on the new plan.
+    const u3 = makeUser({ plan: 'starter', planPeriod: 'annual', planRenewsAt: new Date(now.getTime() + 300 * DAY) });
+    await planService.applyPlanOrder(
+      u3,
+      { changeType: 'upgrade', toTier: 'pro', toPeriod: 'monthly', listPriceMinor: 250000, creditMinor: 821918, amountDueMinor: 0, periodDays: 30 },
+      now
+    );
+    expect(u3.plan).toBe('pro');
+    expect(u3.planRenewsAt.getTime()).toBe(now.getTime() + Math.floor((30 * DAY * 821918) / 250000));
+
+    // New purchase during trial: paid period starts after the trial ends.
+    const u4 = makeUser({ plan: 'free', planRenewsAt: null, planPeriod: 'monthly' });
+    await planService.applyPlanOrder(
+      u4,
+      { changeType: 'new', toTier: 'pro', toPeriod: 'monthly', listPriceMinor: 250000, creditMinor: 0, amountDueMinor: 250000, periodDays: 30, preserveTrial: true, trialEndsAt: new Date(now.getTime() + 10 * DAY) },
+      now
+    );
+    expect(u4.plan).toBe('pro');
+    expect(u4.planRenewsAt.getTime()).toBe(now.getTime() + 40 * DAY);
+
+    // New purchase after trial expired: starts now.
+    const u5 = makeUser({ plan: 'free', planRenewsAt: null, planPeriod: 'monthly' });
+    await planService.applyPlanOrder(
+      u5,
+      { changeType: 'new', toTier: 'business', toPeriod: 'annual', listPriceMinor: 7500000, creditMinor: 0, amountDueMinor: 7500000, periodDays: 365, preserveTrial: true, trialEndsAt: new Date(now.getTime() - DAY) },
+      now
+    );
+    expect(u5.planPeriod).toBe('annual');
+    expect(u5.planRenewsAt.getTime()).toBe(now.getTime() + 365 * DAY);
   });
 
   it('prices monthly and annual plans in whole Naira and minor units', () => {

@@ -2930,6 +2930,301 @@ describe('Online invoice payments (Paystack split)', () => {
   }, 60000);
 });
 
+describe('Plan upgrades — fair unused-time credit & idempotent Paystack activation', () => {
+  const realFetch = globalThis.fetch;
+  const DAY = 86400000;
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  function mockPaystack() {
+    const state = { calls: [], initCalls: [], byRef: new Map(), seq: 0 };
+    globalThis.fetch = async (url, options = {}) => {
+      const u = new URL(String(url));
+      const method = String(options.method || 'GET').toUpperCase();
+      let body = null;
+      try {
+        body = options.body ? JSON.parse(options.body) : null;
+      } catch {
+        body = null;
+      }
+      const path = u.pathname;
+      state.calls.push({ method, path, body });
+      let json;
+      let status = 200;
+      if (method === 'POST' && path === '/transaction/initialize') {
+        state.initCalls.push(body);
+        state.seq += 1;
+        const tx = { id: 880000 + state.seq, amount: body.amount, currency: body.currency, metadata: body.metadata, reference: body.reference };
+        state.byRef.set(body.reference, tx);
+        json = { status: true, data: { authorization_url: `https://checkout.paystack.com/${body.reference}`, reference: body.reference } };
+      } else if (method === 'GET' && path.startsWith('/transaction/verify/')) {
+        const ref = decodeURIComponent(path.split('/').pop());
+        const tx = state.byRef.get(ref);
+        if (!tx) {
+          status = 404;
+          json = { status: false, message: 'Transaction not found' };
+        } else {
+          json = { status: true, data: { ...tx, status: 'success' } };
+        }
+      } else {
+        throw new Error(`Unexpected Paystack call: ${method} ${path}`);
+      }
+      return { ok: status >= 200 && status < 300, status, json: async () => json };
+    };
+    return state;
+  }
+
+  async function sendWebhook(event) {
+    const raw = JSON.stringify(event);
+    const sig = crypto.createHmac('sha512', process.env.PAYSTACK_SECRET_KEY).update(raw).digest('hex');
+    return api().post('/api/v1/payments/webhook').set('Content-Type', 'application/json').set('x-paystack-signature', sig).send(raw);
+  }
+
+  it('quotes unused-time credit, charges the discounted amount, and applies once across verify + webhook (then extend + block downgrade)', async () => {
+    const u = await registerAndVerify({ email: 'plan-upgrade@example.com' });
+    await endTrial(u);
+    // Starter monthly with 10 days left of its 30-day period.
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(u.token)).send({ plan: 'starter', period: 'monthly', days: 10 });
+    const me0 = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(me0.body.user.plan).toBe('starter');
+    expect(me0.body.user.entitlements.effectivePlan).toBe('starter');
+    const starterRenewal = new Date(me0.body.user.planRenewsAt).getTime();
+
+    const ps = mockPaystack();
+
+    // 1) Transparent quotes: Pro monthly receives unused-time credit from Starter; Starter offers extension.
+    const quotes = await api().get('/api/v1/payments/quotes').query({ period: 'monthly' }).set(auth(u.token));
+    expect(quotes.status).toBe(200);
+    const qPro = quotes.body.quotes.pro;
+    expect(qPro).toMatchObject({ allowed: true, changeType: 'upgrade', listPriceMinor: 250000, fromTier: 'starter', fromPeriod: 'monthly' });
+    expect(qPro.creditMinor).toBeGreaterThan(32500);
+    expect(qPro.creditMinor).toBeLessThan(34200);
+    expect(qPro.amountDueMinor).toBe(250000 - qPro.creditMinor);
+    expect(qPro.remainingDays).toBe(10);
+    expect(new Date(qPro.renewsAt).getTime()).toBeGreaterThan(Date.now() + 29 * DAY);
+    expect(quotes.body.quotes.starter).toMatchObject({ allowed: true, changeType: 'extend', amountDueMinor: 100000, creditMinor: 0 });
+    expect(new Date(quotes.body.quotes.starter.renewsAt).getTime()).toBe(starterRenewal + 30 * DAY);
+    expect(quotes.body.quotes.business).toMatchObject({ allowed: true, changeType: 'upgrade', listPriceMinor: 750000 });
+    expect(quotes.body.quotes.business.amountDueMinor).toBe(750000 - quotes.body.quotes.business.creditMinor);
+    // Annual view: Starter monthly → annual is a period_upgrade with credit; annual prices used.
+    const annualQuotes = await api().get('/api/v1/payments/quotes').query({ period: 'annual' }).set(auth(u.token));
+    expect(annualQuotes.body.quotes.starter).toMatchObject({ allowed: true, changeType: 'period_upgrade', listPriceMinor: 1000000 });
+    expect(annualQuotes.body.quotes.starter.amountDueMinor).toBe(1000000 - annualQuotes.body.quotes.starter.creditMinor);
+
+    // 2) Checkout: Paystack is initialized for the discounted amount with the frozen quote in metadata.
+    const start = await api().post('/api/v1/payments/upgrade').set(auth(u.token)).send({ tier: 'pro', period: 'monthly' });
+    expect(start.status).toBe(200);
+    expect(start.body.applied).toBe(false);
+    expect(start.body.authorizationUrl).toMatch(/^https:\/\/checkout\.paystack\.com\//);
+    expect(start.body.amountDueMinor).toBeLessThan(250000);
+    expect(start.body.amountDueMinor).toBe(250000 - start.body.creditMinor);
+    expect(ps.initCalls.length).toBe(1);
+    const initBody = ps.initCalls[0];
+    expect(initBody.amount).toBe(start.body.amountDueMinor);
+    expect(initBody.currency).toBe('NGN');
+    expect(initBody.callback_url).toBe(`http://localhost:4200/upgrade?reference=${start.body.reference}`);
+    expect(initBody.metadata).toMatchObject({
+      userId: u.user.id,
+      purpose: 'receipts-online-pro',
+      tier: 'pro',
+      period: 'monthly',
+      orderReference: start.body.reference,
+      amountDueMinor: start.body.amountDueMinor,
+      creditMinor: start.body.creditMinor,
+    });
+    const reference = start.body.reference;
+
+    // 3) Verify: new plan starts immediately for a full 30-day period (not stacked on the old Starter renewal).
+    const beforeVerify = Date.now();
+    const verify = await api().get(`/api/v1/payments/verify/${reference}`).set(auth(u.token));
+    expect(verify.status).toBe(200);
+    expect(verify.body.user.plan).toBe('pro');
+    expect(verify.body.user.entitlements.effectivePlan).toBe('pro');
+    expect(verify.body.user.entitlements.isPaid).toBe(true);
+    const proRenewal = new Date(verify.body.user.planRenewsAt).getTime();
+    expect(proRenewal).toBeGreaterThanOrEqual(beforeVerify + 30 * DAY - 5000);
+    expect(proRenewal).toBeLessThanOrEqual(Date.now() + 30 * DAY + 5000);
+    expect(verify.body.order).toMatchObject({
+      reference,
+      changeType: 'upgrade',
+      fromTier: 'starter',
+      fromPeriod: 'monthly',
+      toTier: 'pro',
+      toPeriod: 'monthly',
+      listPriceMinor: 250000,
+      creditMinor: start.body.creditMinor,
+      amountDueMinor: start.body.amountDueMinor,
+      status: 'applied',
+    });
+    expect(new Date(verify.body.order.newRenewsAt).getTime()).toBe(proRenewal);
+
+    // Re-verifying the same reference is idempotent (no extra days).
+    const verifyAgain = await api().get(`/api/v1/payments/verify/${reference}`).set(auth(u.token));
+    expect(verifyAgain.status).toBe(200);
+    expect(verifyAgain.body.order.status).toBe('applied');
+    expect(new Date(verifyAgain.body.user.planRenewsAt).getTime()).toBe(proRenewal);
+
+    // A webhook for the same payment (verify + webhook race) must not extend twice.
+    const hook = await sendWebhook({
+      event: 'charge.success',
+      data: { id: 881001, status: 'success', reference, amount: initBody.amount, currency: 'NGN', metadata: initBody.metadata },
+    });
+    expect(hook.status).toBe(200);
+    const afterHook = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(new Date(afterHook.body.user.planRenewsAt).getTime()).toBe(proRenewal);
+
+    // Another account cannot claim this verification reference.
+    const other = await registerAndVerify();
+    const steal = await api().get(`/api/v1/payments/verify/${reference}`).set(auth(other.token));
+    expect(steal.status).toBe(400);
+
+    // 4) Now on Pro monthly: Starter monthly is blocked mid-cycle (no forfeiting prepaid time), Pro offers extension.
+    const qAfter = await api().get('/api/v1/payments/quotes').query({ period: 'monthly' }).set(auth(u.token));
+    expect(qAfter.body.quotes.starter.allowed).toBe(false);
+    expect(qAfter.body.quotes.starter.changeType).toBe('blocked');
+    expect(qAfter.body.quotes.starter.blockedReason).toMatch(/Downgrades are available when your current plan ends/i);
+    expect(qAfter.body.quotes.pro).toMatchObject({ allowed: true, changeType: 'extend', listPriceMinor: 250000, creditMinor: 0, amountDueMinor: 250000 });
+    expect(new Date(qAfter.body.quotes.pro.renewsAt).getTime()).toBe(proRenewal + 30 * DAY);
+    expect(qAfter.body.quotes.business.allowed).toBe(true);
+    expect(qAfter.body.quotes.business.changeType).toBe('upgrade');
+    expect(qAfter.body.quotes.business.creditMinor).toBeGreaterThan(0);
+    const callsBeforeDown = ps.initCalls.length;
+    const down = await api().post('/api/v1/payments/upgrade').set(auth(u.token)).send({ tier: 'starter', period: 'monthly' });
+    expect(down.status).toBe(409);
+    expect(down.body.error.code).toBe('PLAN_CHANGE_NOT_ALLOWED');
+    expect(down.body.error.meta.quote.blockedReason).toBeTruthy();
+    expect(ps.initCalls.length).toBe(callsBeforeDown); // rejected before touching Paystack
+
+    // 5) Extend Pro monthly: full price, 30 days added on top of the current Pro renewal.
+    const extend = await api().post('/api/v1/payments/upgrade').set(auth(u.token)).send({ tier: 'pro', period: 'monthly' });
+    expect(extend.status).toBe(200);
+    expect(extend.body.applied).toBe(false);
+    expect(ps.initCalls.length).toBe(callsBeforeDown + 1);
+    const extInit = ps.initCalls[ps.initCalls.length - 1];
+    expect(extInit.amount).toBe(250000);
+    expect(extInit.metadata).toMatchObject({ orderReference: extend.body.reference, tier: 'pro', period: 'monthly' });
+    const extVerify = await api().get(`/api/v1/payments/verify/${extend.body.reference}`).set(auth(u.token));
+    expect(extVerify.status).toBe(200);
+    expect(extVerify.body.user.plan).toBe('pro');
+    expect(new Date(extVerify.body.user.planRenewsAt).getTime()).toBe(proRenewal + 30 * DAY);
+    expect(extVerify.body.order).toMatchObject({ changeType: 'extend', amountDueMinor: 250000, creditMinor: 0 });
+    // Webhook for the extension again → idempotent.
+    const extHook = await sendWebhook({
+      event: 'charge.success',
+      data: { id: 881002, status: 'success', reference: extend.body.reference, amount: 250000, currency: 'NGN', metadata: extInit.metadata },
+    });
+    expect(extHook.status).toBe(200);
+    const afterExtHook = await api().get('/api/v1/auth/me').set(auth(u.token));
+    expect(new Date(afterExtHook.body.user.planRenewsAt).getTime()).toBe(proRenewal + 30 * DAY);
+  });
+
+  it('applies credit-covered upgrades for ₦0 immediately, keeps trial days, blocks annual→monthly, and settles pending orders from webhook', async () => {
+    const ps = mockPaystack();
+
+    // A) Starter annual with 350 days left → Pro monthly: credit (~₦9,589) covers ₦2,500 fully → ₦0 today + extra days.
+    const a = await registerAndVerify();
+    await endTrial(a);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(a.token)).send({ plan: 'starter', period: 'annual', days: 350 });
+    const qa = await api().get('/api/v1/payments/quotes').query({ period: 'monthly' }).set(auth(a.token));
+    const qaPro = qa.body.quotes.pro;
+    expect(qaPro.allowed).toBe(true);
+    expect(qaPro.changeType).toBe('upgrade');
+    expect(qaPro.amountDueMinor).toBe(0);
+    expect(qaPro.creditMinor).toBeGreaterThan(900000);
+    expect(qaPro.creditDays).toBeGreaterThan(100);
+    const zeroBefore = Date.now();
+    const zero = await api().post('/api/v1/payments/upgrade').set(auth(a.token)).send({ tier: 'pro', period: 'monthly' });
+    expect(zero.status).toBe(200);
+    expect(zero.body.applied).toBe(true);
+    expect(zero.body.authorizationUrl).toBeNull();
+    expect(zero.body.amountDueMinor).toBe(0);
+    expect(ps.initCalls.length).toBe(0); // no Paystack checkout needed
+    expect(zero.body.user.plan).toBe('pro');
+    expect(zero.body.user.entitlements.effectivePlan).toBe('pro');
+    const zeroRenewal = new Date(zero.body.user.planRenewsAt).getTime();
+    const expectedMs = Math.floor((30 * DAY * zero.body.order.creditMinor) / zero.body.order.listPriceMinor);
+    expect(Math.abs(zeroRenewal - (zeroBefore + expectedMs))).toBeLessThan(5000);
+    expect(zeroRenewal).toBeGreaterThan(zeroBefore + 100 * DAY);
+    expect(zero.body.order).toMatchObject({ changeType: 'upgrade', fromTier: 'starter', toTier: 'pro', amountDueMinor: 0, status: 'applied' });
+
+    // B) Free trial user buying Pro: full price, paid period starts after the trial ends (trial days stay free).
+    const b = await registerAndVerify();
+    const bMe = await api().get('/api/v1/auth/me').set(auth(b.token));
+    const trialEnd = new Date(bMe.body.user.entitlements.trial.endsAt).getTime();
+    const qb = await api().get('/api/v1/payments/quotes').query({ period: 'monthly' }).set(auth(b.token));
+    expect(qb.body.quotes.pro).toMatchObject({ allowed: true, changeType: 'new', amountDueMinor: 250000, creditMinor: 0, preserveTrial: true });
+    expect(new Date(qb.body.quotes.pro.startsAt).getTime()).toBe(trialEnd);
+    expect(new Date(qb.body.quotes.pro.renewsAt).getTime()).toBe(trialEnd + 30 * DAY);
+    const startB = await api().post('/api/v1/payments/upgrade').set(auth(b.token)).send({ tier: 'pro', period: 'monthly' });
+    expect(startB.status).toBe(200);
+    expect(startB.body.amountDueMinor).toBe(250000);
+    expect(ps.initCalls.length).toBe(1);
+    const verifyB = await api().get(`/api/v1/payments/verify/${startB.body.reference}`).set(auth(b.token));
+    expect(verifyB.status).toBe(200);
+    expect(verifyB.body.user.plan).toBe('pro');
+    expect(verifyB.body.user.entitlements.isTrial).toBe(false);
+    const newEndB = new Date(verifyB.body.user.planRenewsAt).getTime();
+    expect(Math.abs(newEndB - (trialEnd + 30 * DAY))).toBeLessThan(5000);
+
+    // C) Pro annual → Pro monthly is blocked mid-cycle (keeps annual time), while upgrading to Business monthly is allowed.
+    const c = await registerAndVerify();
+    await endTrial(c);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(c.token)).send({ plan: 'pro', period: 'annual', days: 300 });
+    const qcMonthly = await api().get('/api/v1/payments/quotes').query({ period: 'monthly' }).set(auth(c.token));
+    expect(qcMonthly.body.quotes.pro.allowed).toBe(false);
+    expect(qcMonthly.body.quotes.pro.changeType).toBe('blocked');
+    expect(qcMonthly.body.quotes.pro.blockedReason).toMatch(/annual plan ends/i);
+    expect(qcMonthly.body.quotes.business.allowed).toBe(true);
+    // Pro annual 300 days left = ₦20,547.95 credit → Business monthly ₦7,500 covered in full → ₦0 + 82 days.
+    expect(qcMonthly.body.quotes.business.amountDueMinor).toBe(0);
+    expect(qcMonthly.body.quotes.business.creditDays).toBeGreaterThan(75);
+    const blockC = await api().post('/api/v1/payments/upgrade').set(auth(c.token)).send({ tier: 'pro', period: 'monthly' });
+    expect(blockC.status).toBe(409);
+    expect(blockC.body.error.code).toBe('PLAN_CHANGE_NOT_ALLOWED');
+    expect(ps.initCalls.length).toBe(1); // unchanged — blocked before Paystack
+
+    // D) Webhook-first settlement of a discounted upgrade order; verify afterwards is idempotent.
+    const d = await registerAndVerify();
+    await endTrial(d);
+    await api().post('/api/v1/payments/dev-set-plan').set(auth(d.token)).send({ plan: 'starter', period: 'monthly', days: 10 });
+    const startD = await api().post('/api/v1/payments/upgrade').set(auth(d.token)).send({ tier: 'business', period: 'monthly' });
+    expect(startD.status).toBe(200);
+    expect(startD.body.applied).toBe(false);
+    expect(startD.body.creditMinor).toBeGreaterThan(32500);
+    expect(startD.body.creditMinor).toBeLessThan(34200);
+    expect(startD.body.amountDueMinor).toBe(750000 - startD.body.creditMinor);
+    expect(ps.initCalls.length).toBe(2);
+    const initD = ps.initCalls[ps.initCalls.length - 1];
+    expect(initD.amount).toBe(startD.body.amountDueMinor);
+    // A mismatched webhook (too small) must not activate the plan.
+    const badHook = await sendWebhook({
+      event: 'charge.success',
+      data: { id: 882000, status: 'success', reference: startD.body.reference, amount: 100000, currency: 'NGN', metadata: initD.metadata },
+    });
+    expect(badHook.status).toBe(200);
+    const stillStarter = await api().get('/api/v1/auth/me').set(auth(d.token));
+    expect(stillStarter.body.user.plan).toBe('starter');
+    // Correct webhook settles the discounted order.
+    const hookD = await sendWebhook({
+      event: 'charge.success',
+      data: { id: 882001, status: 'success', reference: startD.body.reference, amount: initD.amount, currency: 'NGN', metadata: initD.metadata },
+    });
+    expect(hookD.status).toBe(200);
+    const meD = await api().get('/api/v1/auth/me').set(auth(d.token));
+    expect(meD.body.user.plan).toBe('business');
+    expect(meD.body.user.entitlements.effectivePlan).toBe('business');
+    const renewalD = new Date(meD.body.user.planRenewsAt).getTime();
+    expect(renewalD).toBeGreaterThan(Date.now() + 29 * DAY);
+    expect(renewalD).toBeLessThan(Date.now() + 31 * DAY);
+    const verifyD = await api().get(`/api/v1/payments/verify/${startD.body.reference}`).set(auth(d.token));
+    expect(verifyD.status).toBe(200);
+    expect(verifyD.body.order).toMatchObject({ changeType: 'upgrade', fromTier: 'starter', toTier: 'business', creditMinor: startD.body.creditMinor, amountDueMinor: startD.body.amountDueMinor, status: 'applied' });
+    expect(new Date(verifyD.body.user.planRenewsAt).getTime()).toBe(renewalD);
+  }, 60000);
+});
+
 describe('Server-side PDF generation', () => {
   function binaryParser(res, callback) {
     const chunks = [];

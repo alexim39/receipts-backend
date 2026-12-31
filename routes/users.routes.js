@@ -6,6 +6,7 @@ const BusinessProfile = require('../models/BusinessProfile');
 const Invoice = require('../models/Invoice');
 const Counter = require('../models/Counter');
 const RefreshToken = require('../models/RefreshToken');
+const PlanOrder = require('../models/PlanOrder');
 const { validate } = require('../middleware/validate');
 const { asyncHandler } = require('../utils/asyncHandler');
 const { AppError } = require('../utils/AppError');
@@ -280,6 +281,7 @@ router.delete(
       business ? Counter.deleteMany({ businessId: business._id }) : Promise.resolve(),
       business ? BusinessProfile.deleteOne({ _id: business._id }) : Promise.resolve(),
       RefreshToken.deleteMany({ userId: user._id }),
+      PlanOrder.deleteMany({ userId: user._id }),
       User.deleteOne({ _id: user._id }),
     ]);
 
