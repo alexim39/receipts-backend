@@ -238,7 +238,7 @@ function pricingLines() {
     }
   }
   lines.push(
-    `- **${trialDays}-day Pro trial** — every new account gets full Pro access free for ${trialDays} days from sign-up (no card needed); after that it moves to Free automatically unless a paid plan is chosen.`
+    `- **${trialDays}-day Pro trial** - every new account gets full Pro access free for ${trialDays} days from sign-up (no card needed), including Team & locations (up to 5 staff logins across 3 branches); after that it moves to Free automatically unless a paid plan is chosen.`
   );
   lines.push(`- Compare plans: ${base}/pricing`);
   return lines.join('\n');

@@ -56,7 +56,7 @@ const PRO_FEATURES = [
 
 const BUSINESS_FEATURES = [
   'All Pro features',
-  'Staff logins & multiple locations (up to 5 staff, 3 locations)',
+  'Team & locations: staff logins & multiple branches (up to 5 staff, 3 locations)',
   'All 10 receipt designs incl. exclusive Heritage Booklet & Noir Prestige',
   'CSV export of invoices & payments',
   'Higher reminder SMS allowance (300 a month)',
@@ -138,7 +138,7 @@ const PLAN_DEFS = {
   business: {
     id: 'business',
     name: 'Business',
-    tagline: 'For high-volume businesses',
+    tagline: 'For teams & multi-location businesses',
     monthlyPriceNgn: BUSINESS_PRICE_NGN,
     annualPriceNgn: BUSINESS_ANNUAL_NGN,
     monthlyInvoiceLimit: null,
