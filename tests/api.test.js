@@ -770,6 +770,269 @@ describe('Plans, quota & upgrade', () => {
   });
 });
 
+describe('Buyer wallet (My receipts) — receipts from every seller in one place', () => {
+  it('auto-links receipts from multiple sellers by verified phone & email, supports explicit saves, and keeps access private', async () => {
+    const stamp = Date.now();
+    const buyerPhone = nextPhone();
+    const buyerEmail = `alex.buyer.${stamp}@example.com`;
+    const alex = await registerAndVerify({ fullName: 'Alex Buyer', phone: buyerPhone, email: buyerEmail });
+    expect(alex.user.emailVerified).toBe(false);
+    expect(alex.user.phoneVerified).toBe(true);
+
+    // Two unrelated sellers on Receipts.online
+    const chine = await registerAndVerify({ fullName: 'Chine Seller' });
+    await setupBusiness(chine.token, { businessName: 'Chine Fashion' });
+    const frank = await registerAndVerify({ fullName: 'Frank Seller' });
+    await setupBusiness(frank.token, { businessName: 'Frank Electronics' });
+
+    // Chine sells to Alex (local phone format normalized to E.164 on the invoice) and marks it PAID → receipt.
+    const chineInv = await createInvoice(chine.token, {
+      customer: { name: 'Alex Buyer', phone: buyerPhone, email: '', address: '' },
+      items: [{ description: 'Ankara fabric', quantity: 1, unitPriceMinor: 500000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(chineInv.status).toBe(201);
+    const chineId = chineInv.body.invoice.id;
+    const chineSlug = chineInv.body.invoice.publicSlug;
+    expect(chineInv.body.invoice.customer.phone).toBe(alex.normalizedPhone); // normalized E.164
+    const paid = await api().post(`/api/v1/invoices/${chineId}/payments`).set(auth(chine.token)).send({ full: true, method: 'cash' });
+    expect(paid.status).toBe(201);
+    expect(paid.body.invoice.status).toBe('PAID');
+
+    // Frank sells to Alex's email only (no phone recorded).
+    const frankEmailInv = await createInvoice(frank.token, {
+      customer: { name: 'Alex Buyer', phone: '', email: buyerEmail, address: '' },
+      items: [{ description: 'Bluetooth speaker', quantity: 1, unitPriceMinor: 300000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(frankEmailInv.status).toBe(201);
+    const frankEmailId = frankEmailInv.body.invoice.id;
+
+    // Another Frank invoice with different contact details — only appears when Alex explicitly saves it from the link.
+    const savedInv = await createInvoice(frank.token, {
+      customer: { name: 'A. Buyer', phone: '08035550123', email: 'someone.else@example.com', address: '' },
+      items: [{ description: 'Phone charger', quantity: 1, unitPriceMinor: 150000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(savedInv.status).toBe(201);
+    const savedSlug = savedInv.body.invoice.publicSlug;
+
+    // A receipt for a different customer by Chine must never appear in Alex's wallet.
+    await createInvoice(chine.token, {
+      customer: { name: 'Other Person', phone: '08090001111', email: 'other.person@example.com', address: '' },
+      items: [{ description: 'Shoes', quantity: 1, unitPriceMinor: 400000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+
+    // Before verifying email: phone-matched receipt only; the email-only one is pending verification.
+    const before = await api().get('/api/v1/buyer/summary').set(auth(alex.token));
+    expect(before.status).toBe(200);
+    expect(before.body).toMatchObject({ totalReceipts: 1, paidReceipts: 1, sellersCount: 1, pendingEmailReceipts: 1 });
+    expect(before.body.identity).toMatchObject({ phone: alex.normalizedPhone, phoneVerified: true, email: buyerEmail, emailVerified: false });
+    expect(before.body.totalsByCurrency).toEqual([{ currencyCode: 'NGN', currencySymbol: '₦', totalPaidMinor: 500000, count: 1 }]);
+
+    const saveRes = await api().post('/api/v1/buyer/save').set(auth(alex.token)).send({ slug: savedSlug });
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.body).toMatchObject({ saved: true, own: false, autoIncluded: false, invoiceId: savedInv.body.invoice.id });
+
+    const lookupSaved = await api().get('/api/v1/buyer/lookup').query({ slug: savedSlug }).set(auth(alex.token));
+    expect(lookupSaved.body).toMatchObject({ exists: true, ownInvoice: false, inWallet: true, savedManually: true, autoMatched: false });
+    const lookupAuto = await api().get('/api/v1/buyer/lookup').query({ slug: chineSlug }).set(auth(alex.token));
+    expect(lookupAuto.body).toMatchObject({ exists: true, ownInvoice: false, inWallet: true, autoMatched: true, savedManually: false });
+
+    const listBefore = await api().get('/api/v1/buyer/receipts').set(auth(alex.token));
+    expect(listBefore.status).toBe(200);
+    expect(listBefore.body.total).toBe(2);
+    const chineCard = listBefore.body.items.find((i) => i.id === chineId);
+    expect(chineCard).toMatchObject({ documentType: 'RECEIPT', status: 'PAID', businessName: 'Chine Fashion', source: 'phone', autoMatched: true, savedManually: false, linkActive: true });
+    const savedCard = listBefore.body.items.find((i) => i.id === savedInv.body.invoice.id);
+    expect(savedCard).toMatchObject({ businessName: 'Frank Electronics', source: 'saved', savedManually: true, autoMatched: false });
+    // Email-only receipt is not visible before verification.
+    expect(listBefore.body.items.some((i) => i.id === frankEmailId)).toBe(false);
+
+    // Email verification OTP flow
+    const req = await api().post('/api/v1/users/me/email/verify/request').set(auth(alex.token));
+    expect(req.status).toBe(200);
+    expect(req.body.sent).toBe(true);
+    expect(req.body.devOtp).toMatch(/^\d{6}$/);
+    const wrongCode = req.body.devOtp === '000000' ? '111111' : '000000';
+    const badVerify = await api().post('/api/v1/users/me/email/verify').set(auth(alex.token)).send({ code: wrongCode });
+    expect(badVerify.status).toBe(400);
+    const verified = await api().post('/api/v1/users/me/email/verify').set(auth(alex.token)).send({ code: req.body.devOtp });
+    expect(verified.status).toBe(200);
+    expect(verified.body.user.emailVerified).toBe(true);
+    const me = await api().get('/api/v1/auth/me').set(auth(alex.token));
+    expect(me.body.user.emailVerified).toBe(true);
+
+    // After verification the email-only receipt appears automatically.
+    const after = await api().get('/api/v1/buyer/summary').set(auth(alex.token));
+    expect(after.body).toMatchObject({ totalReceipts: 3, paidReceipts: 1, sellersCount: 2, pendingEmailReceipts: 0 });
+    const listAfter = await api().get('/api/v1/buyer/receipts').set(auth(alex.token));
+    expect(listAfter.body.total).toBe(3);
+    const frankCard = listAfter.body.items.find((i) => i.id === frankEmailId);
+    expect(frankCard).toMatchObject({ businessName: 'Frank Electronics', source: 'email', autoMatched: true, status: 'UNPAID' });
+
+    // Filters, search and pagination
+    const paidOnly = await api().get('/api/v1/buyer/receipts').query({ status: 'PAID' }).set(auth(alex.token));
+    expect(paidOnly.body.items.map((i) => i.id)).toEqual([chineId]);
+    const searchFrank = await api().get('/api/v1/buyer/receipts').query({ q: 'Frank' }).set(auth(alex.token));
+    expect(searchFrank.body.total).toBe(2);
+    const page2 = await api().get('/api/v1/buyer/receipts').query({ limit: 2, page: 2 }).set(auth(alex.token));
+    expect(page2.body.items.length).toBe(1);
+    expect(page2.body.total).toBe(3);
+
+    // Full buyer-safe detail (no contact details or seller-private fields leaked)
+    const detail = await api().get(`/api/v1/buyer/receipts/${frankEmailId}`).set(auth(alex.token));
+    expect(detail.status).toBe(200);
+    expect(detail.body.business.businessName).toBe('Frank Electronics');
+    expect(detail.body.invoice.items[0].description).toBe('Bluetooth speaker');
+    expect(detail.body.receipt).toMatchObject({ id: frankEmailId, autoMatched: true, savedManually: false, source: 'email', linkActive: true });
+    expect(JSON.stringify(detail.body)).not.toContain(buyerEmail);
+    expect(JSON.stringify(detail.body)).not.toContain(alex.normalizedPhone);
+
+    // Access control: a different account sees none of Alex's receipts and cannot open/save/remove them.
+    const stranger = await registerAndVerify({ fullName: 'Stranger Buyer' });
+    const strangerSummary = await api().get('/api/v1/buyer/summary').set(auth(stranger.token));
+    expect(strangerSummary.body.totalReceipts).toBe(0);
+    expect((await api().get(`/api/v1/buyer/receipts/${chineId}`).set(auth(stranger.token))).status).toBe(404);
+    expect((await api().delete(`/api/v1/buyer/saved/${savedInv.body.invoice.id}`).set(auth(stranger.token))).status).toBe(404);
+    expect((await api().get('/api/v1/buyer/receipts')).status).toBe(401); // requires login
+
+    // Explicit saves can be removed; auto-matched receipts stay in the wallet.
+    const unsave = await api().delete(`/api/v1/buyer/saved/${savedInv.body.invoice.id}`).set(auth(alex.token));
+    expect(unsave.status).toBe(200);
+    expect(unsave.body).toMatchObject({ removed: true, autoMatched: false });
+    expect((await api().get(`/api/v1/buyer/receipts/${savedInv.body.invoice.id}`).set(auth(alex.token))).status).toBe(404);
+    const unsaveAuto = await api().delete(`/api/v1/buyer/saved/${chineId}`).set(auth(alex.token));
+    expect(unsaveAuto.body).toMatchObject({ removed: true, autoMatched: true });
+    expect((await api().get('/api/v1/buyer/receipts').set(auth(alex.token))).body.total).toBe(2);
+
+    // The same buyer account can also run a business and issue its own receipts (no separate account type):
+    // own invoices stay in the seller dashboard, not "My receipts".
+    const biz = await api().put('/api/v1/business').set(auth(alex.token)).send(businessPayload({ businessName: 'Alex Ventures' }));
+    expect(biz.status).toBe(200);
+    const ownInvoice = await createInvoice(alex.token, {
+      customer: { name: 'Walk-in Customer', phone: '08090002222', email: '', address: '' },
+      items: [{ description: 'Consulting', quantity: 1, unitPriceMinor: 200000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(ownInvoice.status).toBe(201);
+    const ownSlug = ownInvoice.body.invoice.publicSlug;
+    const ownSave = await api().post('/api/v1/buyer/save').set(auth(alex.token)).send({ slug: ownSlug });
+    expect(ownSave.body).toMatchObject({ saved: false, own: true });
+    const ownLookup = await api().get('/api/v1/buyer/lookup').query({ slug: ownSlug }).set(auth(alex.token));
+    expect(ownLookup.body).toMatchObject({ exists: true, ownInvoice: true, inWallet: false });
+    const afterOwn = await api().get('/api/v1/buyer/summary').set(auth(alex.token));
+    expect(afterOwn.body.totalReceipts).toBe(2); // still only receipts from other sellers
+
+    // Seller self-invoice (Chine writes an invoice to her own phone) never lands in Chine's My receipts.
+    const selfInv = await createInvoice(chine.token, {
+      customer: { name: 'Chine Seller', phone: chine.normalizedPhone, email: '', address: '' },
+      items: [{ description: 'Self test', quantity: 1, unitPriceMinor: 100000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(selfInv.status).toBe(201);
+    const chineWallet = await api().get('/api/v1/buyer/summary').set(auth(chine.token));
+    expect(chineWallet.body.totalReceipts).toBe(0);
+  });
+
+  it('handles revoked links, email changes, phone normalization and account deletion cleanup', async () => {
+    const stamp = Date.now();
+    const buyerPhone = nextPhone();
+    const oldEmail = `old.buyer.${stamp}@example.com`;
+    const newEmail = `new.buyer.${stamp}@example.com`;
+    const seller = await registerAndVerify({ fullName: 'Grace Seller' });
+    await setupBusiness(seller.token, { businessName: 'Grace Stores' });
+    const buyer = await registerAndVerify({ fullName: 'Bola Buyer', phone: buyerPhone, email: oldEmail });
+
+    // Email-only invoice from Grace to Bola
+    const emailInv = await createInvoice(seller.token, {
+      customer: { name: 'Bola Buyer', phone: '', email: oldEmail, address: '' },
+      items: [{ description: 'Groceries', quantity: 1, unitPriceMinor: 250000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(emailInv.status).toBe(201);
+
+    // Verify old email → receipt appears; changing email resets verification and hides it again.
+    const req = await api().post('/api/v1/users/me/email/verify/request').set(auth(buyer.token));
+    expect(req.status).toBe(200);
+    const verified = await api().post('/api/v1/users/me/email/verify').set(auth(buyer.token)).send({ code: req.body.devOtp });
+    expect(verified.body.user.emailVerified).toBe(true);
+    expect((await api().get('/api/v1/buyer/summary').set(auth(buyer.token))).body.totalReceipts).toBe(1);
+
+    const changed = await api().patch('/api/v1/users/me').set(auth(buyer.token)).send({ email: newEmail });
+    expect(changed.status).toBe(200);
+    expect(changed.body.user.email).toBe(newEmail);
+    expect(changed.body.user.emailVerified).toBe(false);
+    expect((await api().get('/api/v1/buyer/summary').set(auth(buyer.token))).body.totalReceipts).toBe(0);
+
+    // Another receipt sent to the new email stays pending until the new email is verified.
+    const newEmailInv = await createInvoice(seller.token, {
+      customer: { name: 'Bola Buyer', phone: '', email: newEmail, address: '' },
+      items: [{ description: 'Drinks', quantity: 1, unitPriceMinor: 120000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(newEmailInv.status).toBe(201);
+    const pending = await api().get('/api/v1/buyer/summary').set(auth(buyer.token));
+    expect(pending.body).toMatchObject({ totalReceipts: 0, pendingEmailReceipts: 1 });
+
+    // Phone matching works with local/international formats (normalized on write) — even without email verification.
+    const localFormat = buyer.phone; // local 11-digit format e.g. 0803… → normalized to +234… on the invoice
+    const phoneInv = await createInvoice(seller.token, {
+      customer: { name: 'Bola Buyer', phone: localFormat, email: '', address: '' },
+      items: [{ description: 'Rice (5kg)', quantity: 1, unitPriceMinor: 700000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(phoneInv.status).toBe(201);
+    expect(phoneInv.body.invoice.customer.phone).toBe(buyer.normalizedPhone);
+    const afterPhone = await api().get('/api/v1/buyer/summary').set(auth(buyer.token));
+    expect(afterPhone.body.totalReceipts).toBe(1);
+
+    // Revoked links cannot be newly saved; missing slugs 404.
+    const revokable = await createInvoice(seller.token, {
+      customer: { name: 'Bola Buyer', phone: '', email: 'different@example.com', address: '' },
+      items: [{ description: 'Notebook', quantity: 1, unitPriceMinor: 50000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    const revoke = await api().post(`/api/v1/invoices/${revokable.body.invoice.id}/revoke-link`).set(auth(seller.token));
+    expect(revoke.status).toBe(200);
+    const saveRevoked = await api().post('/api/v1/buyer/save').set(auth(buyer.token)).send({ slug: revokable.body.invoice.publicSlug });
+    expect(saveRevoked.status).toBe(410);
+    expect(saveRevoked.body.error.code).toBe('LINK_UNAVAILABLE');
+    const saveMissing = await api().post('/api/v1/buyer/save').set(auth(buyer.token)).send({ slug: 'does-not-exist-slug' });
+    expect(saveMissing.status).toBe(404);
+
+    // Explicitly saved receipt is cleaned up when the buyer deletes their account.
+    const savedInv = await createInvoice(seller.token, {
+      customer: { name: 'Bola B.', phone: '08035559999', email: 'other.buyer@example.com', address: '' },
+      items: [{ description: 'Bags', quantity: 1, unitPriceMinor: 90000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    const savedId = savedInv.body.invoice.id;
+    const saved = await api().post('/api/v1/buyer/save').set(auth(buyer.token)).send({ slug: savedInv.body.invoice.publicSlug });
+    expect(saved.status).toBe(200);
+    expect(saved.body.saved).toBe(true);
+    let savedDoc = await Invoice.findById(savedId).lean();
+    expect(savedDoc.savedByUserIds.map(String)).toContain(buyer.user.id);
+
+    const del = await api().delete('/api/v1/users/me').set(auth(buyer.token)).send({ password: buyer.password });
+    expect(del.status).toBe(200);
+    savedDoc = await Invoice.findById(savedId).lean();
+    expect(savedDoc.savedByUserIds.map(String)).not.toContain(buyer.user.id);
+  });
+});
+
 describe('Account settings, email sharing, export & deletion', () => {
   it('updates profile, changes password, changes phone via OTP, and toggles large text', async () => {
     const u = await registerAndVerify();

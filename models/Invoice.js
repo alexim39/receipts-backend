@@ -168,6 +168,11 @@ const invoiceSchema = new mongoose.Schema(
     businessSnapshot: { type: businessSnapshotSchema, default: null },
     /** Optional customer signature (only when the customer chooses “Save to this receipt”). */
     customerSignature: { type: customerSignatureSchema, default: null },
+    /**
+     * Buyer accounts that explicitly saved this receipt from its public link ("Save to my receipts").
+     * Auto-matched buyer receipts (by verified phone / verified email) are resolved at query time.
+     */
+    savedByUserIds: { type: [mongoose.Schema.Types.ObjectId], ref: 'User', default: [] },
     notes: { type: String, trim: true, default: '', maxlength: 500 },
 
     isDeleted: { type: Boolean, default: false },
@@ -197,6 +202,10 @@ invoiceSchema.index({ userId: 1, isDeleted: 1, finalizedAt: -1 });
 invoiceSchema.index({ userId: 1, status: 1 });
 invoiceSchema.index({ userId: 1, dueDate: 1 });
 invoiceSchema.index({ userId: 1, isDraft: 1, finalizedAt: 1 });
+// Buyer wallet ("My receipts"): cross-seller lookup by the buyer's verified phone / verified email / explicit saves.
+invoiceSchema.index({ 'customer.phone': 1, isDraft: 1, isDeleted: 1, finalizedAt: -1 });
+invoiceSchema.index({ 'customer.email': 1, isDraft: 1, isDeleted: 1, finalizedAt: -1 });
+invoiceSchema.index({ savedByUserIds: 1, isDraft: 1, isDeleted: 1, finalizedAt: -1 });
 // One provider payment reference can only ever be credited to one invoice/payment entry.
 invoiceSchema.index(
   { 'payments.providerReference': 1 },

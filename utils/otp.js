@@ -14,6 +14,7 @@ const PURPOSE_TEXT = {
   verify: 'verify your phone number',
   login: 'log in to your account',
   reset: 'reset your password',
+  'verify-email': 'verify your email address',
 };
 
 function otpSecret() {

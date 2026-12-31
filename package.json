@@ -13,6 +13,7 @@
     "backfill:signatures": "node scripts/backfill-signatures.js",
     "backfill:branding": "node scripts/backfill-branding.js",
     "backfill:trial": "node scripts/backfill-trial.js",
+    "backfill:buyer": "node scripts/backfill-buyer-matching.js",
     "seo:indexnow": "node scripts/indexnow.js",
     "make-pro": "node scripts/make-pro.js",
     "make-admin": "node scripts/make-admin.js",

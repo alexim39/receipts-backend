@@ -140,7 +140,12 @@ router.post(
     if (user) {
       user.fullName = fullName;
       user.passwordHash = passwordHash;
-      user.email = email || undefined;
+      if ((user.email || '') !== (email || '')) {
+        user.email = email || undefined;
+        // A changed email must be verified again before email-matched receipts appear.
+        user.emailVerified = false;
+        user.emailVerifiedAt = null;
+      }
       user.phoneVerified = false;
       // First touch wins: keep attribution from an earlier registration attempt if present.
       if (acquisition && !user.acquisition?.capturedAt) user.acquisition = acquisition;

@@ -15,8 +15,15 @@ const { normalizePhone, maskPhone } = require('../utils/phone');
 const { issueOtp, verifyOtp } = require('../utils/otp');
 const { issueSession, revokeAllForUser } = require('../utils/tokens');
 const { isProd, clientUrl } = require('../utils/constants');
+const { buyerReceiptsForExport } = require('../services/buyer.service');
 
 const router = express.Router();
+
+function maskEmail(email) {
+  const [local, domain] = String(email || '').split('@');
+  if (!local || !domain) return '';
+  return `${local.slice(0, 2)}***@${domain}`;
+}
 
 const optionalEmailField = z.preprocess(
   (value) => {
@@ -56,6 +63,7 @@ const changePhoneRequestSchema = z.object({
     }),
 });
 const changePhoneVerifySchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code') });
+const emailVerifyCodeSchema = z.object({ code: z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code') });
 const deleteSchema = z.object({ password: z.string().min(1, 'Enter your password to confirm') });
 
 /* PATCH /api/v1/users/me */
@@ -77,7 +85,19 @@ router.patch(
           });
         }
       }
-      user.email = nextEmail;
+      const previousEmail = user.email || '';
+      if ((nextEmail || '') !== previousEmail) {
+        user.email = nextEmail;
+        // A new/changed email must be verified again before email-matched receipts appear in My receipts.
+        user.emailVerified = false;
+        user.emailVerifiedAt = null;
+        if (user.otpPurpose === 'verify-email') {
+          user.otpHash = undefined;
+          user.otpExpiresAt = undefined;
+          user.otpAttempts = 0;
+          user.otpPurpose = undefined;
+        }
+      }
     }
     try {
       await user.save();
@@ -89,6 +109,55 @@ router.patch(
       }
       throw err;
     }
+    res.json({ user: safeUser(user) });
+  })
+);
+
+/* POST /api/v1/users/me/email/verify/request — send a 6-digit code to the account email */
+router.post(
+  '/me/email/verify/request',
+  asyncHandler(async (req, res) => {
+    const user = req.user;
+    if (!user.email) {
+      throw new AppError(422, 'EMAIL_REQUIRED', 'Add an email address first, then verify it.', {
+        fields: { email: 'Add an email address first, then verify it' },
+      });
+    }
+    if (user.emailVerified) {
+      return res.json({ sent: false, alreadyVerified: true, emailHint: maskEmail(user.email) });
+    }
+    let otp;
+    try {
+      otp = await issueOtp(user, 'verify-email', { channel: 'email' });
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      throw new AppError(502, 'EMAIL_SEND_FAILED', "We couldn't send the verification email right now. Please try again in a moment.");
+    }
+    res.json({
+      sent: true,
+      channel: 'email',
+      emailHint: maskEmail(user.email),
+      ...(!isProd() && otp.devOtp ? { devOtp: otp.devOtp } : {}),
+    });
+  })
+);
+
+/* POST /api/v1/users/me/email/verify { code } — confirm ownership of the email address */
+router.post(
+  '/me/email/verify',
+  validate({ body: emailVerifyCodeSchema }),
+  asyncHandler(async (req, res) => {
+    const user = req.user;
+    if (!user.email) {
+      throw new AppError(422, 'EMAIL_REQUIRED', 'Add an email address first, then verify it.', {
+        fields: { email: 'Add an email address first, then verify it' },
+      });
+    }
+    if (user.emailVerified) return res.json({ user: safeUser(user) });
+    await verifyOtp(user, req.body.code, 'verify-email');
+    user.emailVerified = true;
+    user.emailVerifiedAt = new Date();
+    await user.save();
     res.json({ user: safeUser(user) });
   })
 );
@@ -172,9 +241,10 @@ router.get(
   '/me/export',
   asyncHandler(async (req, res) => {
     const user = req.user;
-    const [business, invoices] = await Promise.all([
+    const [business, invoices, receivedReceipts] = await Promise.all([
       BusinessProfile.findOne({ userId: user._id }).lean(),
       Invoice.find({ userId: user._id, isDraft: false }).sort({ createdAt: 1 }).lean(),
+      buyerReceiptsForExport(user),
     ]);
     const payload = {
       exportedAt: new Date().toISOString(),
@@ -182,6 +252,7 @@ router.get(
       user: safeUser(user),
       business: business || null,
       invoices,
+      receivedReceipts,
     };
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="receipts-online-export.json"');
@@ -204,6 +275,8 @@ router.delete(
 
     await Promise.all([
       Invoice.deleteMany({ userId: user._id }),
+      // Remove the deleted account from other sellers' receipts it had explicitly saved.
+      Invoice.updateMany({ savedByUserIds: user._id }, { $pull: { savedByUserIds: user._id } }),
       business ? Counter.deleteMany({ businessId: business._id }) : Promise.resolve(),
       business ? BusinessProfile.deleteOne({ _id: business._id }) : Promise.resolve(),
       RefreshToken.deleteMany({ userId: user._id }),

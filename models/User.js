@@ -31,6 +31,9 @@ const userSchema = new mongoose.Schema(
     phone: { type: String, required: true, unique: true, trim: true },
     phoneVerified: { type: Boolean, default: false },
     email: { type: String, lowercase: true, trim: true },
+    /** True only after the user confirms a 6-digit code sent to this email (needed to auto-link email receipts). */
+    emailVerified: { type: Boolean, default: false },
+    emailVerifiedAt: { type: Date, default: null },
     passwordHash: { type: String, required: true },
     /** 'user' sees the app; 'admin' can use the /api/v1/admin endpoints and the /admin app. */
     role: { type: String, enum: ['user', 'admin'], default: 'user' },
@@ -45,7 +48,7 @@ const userSchema = new mongoose.Schema(
     otpExpiresAt: { type: Date },
     otpAttempts: { type: Number, default: 0 },
     otpLastSentAt: { type: Date },
-    otpPurpose: { type: String, enum: ['verify', 'login', 'reset', 'change-phone'] },
+    otpPurpose: { type: String, enum: ['verify', 'login', 'reset', 'change-phone', 'verify-email'] },
     otpNewPhone: { type: String },
     /** Daily OTP send cap keyed by WAT date (YYYY-MM-DD). */
     otpDailyDate: { type: String, default: '' },

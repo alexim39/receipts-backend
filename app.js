@@ -29,6 +29,7 @@ const { pdfHealthLabel } = require('./services/pdf.service');
 
 const authRoutes = require('./routes/auth.routes');
 const usersRoutes = require('./routes/users.routes');
+const buyerRoutes = require('./routes/buyer.routes');
 const businessRoutes = require('./routes/business.routes');
 const invoiceRoutes = require('./routes/invoice.routes');
 const publicRoutes = require('./routes/public.routes');
@@ -265,6 +266,7 @@ function createApp() {
   );
   api.use('/auth', authLimiter, authRoutes);
   api.use('/users', requireAuth, usersRoutes);
+  api.use('/buyer', requireAuth, buyerRoutes);
   api.use('/business', requireAuth, businessRoutes);
   api.use('/invoices', requireAuth, invoiceRoutes);
   api.use('/public', publicLimiter, publicRoutes);
@@ -365,7 +367,7 @@ function createApp() {
     //  - Unknown paths return a real HTTP 404 (with the SPA shell so Angular can show "Page not found").
     const distRoot = path.resolve(distDir);
     const csrPath = path.join(distRoot, fs.existsSync(path.join(distRoot, 'index.csr.html')) ? 'index.csr.html' : 'index.html');
-    const APP_ROUTE_RE = /^\/(?:auth|upgrade|dashboard|settings\/(?:mirror|account)|invoices\/new|invoices\/[^/]+\/edit|print\/invoice)$/;
+    const APP_ROUTE_RE = /^\/(?:auth|upgrade|dashboard|receipts|receipts\/[^/]+|settings\/(?:mirror|account)|invoices\/new|invoices\/[^/]+\/edit|print\/invoice)$/;
     app.get(/^\/(?!api\/|uploads\/|v\/|admin|robots\.txt|sitemap\.xml|llms|og\/|og-default\.png|assets\/).*/, (req, res, next) => {
       if (req.method !== 'GET') return next();
       let clean;

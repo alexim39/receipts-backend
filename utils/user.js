@@ -11,6 +11,7 @@ function safeUser(user) {
     phone: obj.phone,
     phoneVerified: !!obj.phoneVerified,
     email: obj.email || '',
+    emailVerified: !!obj.emailVerified,
     role: obj.role || 'user',
     isAdmin: isAdmin(obj),
     plan: obj.plan,

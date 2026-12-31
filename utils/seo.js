@@ -23,7 +23,7 @@ const PUBLIC_PAGES = [
 ];
 
 /** App areas search engines should not crawl (public receipt links /v/ stay crawlable but noindex). */
-const DISALLOW_PATHS = ['/api/', '/admin', '/dashboard', '/invoices', '/settings', '/upgrade', '/auth', '/print'];
+const DISALLOW_PATHS = ['/api/', '/admin', '/dashboard', '/receipts', '/invoices', '/settings', '/upgrade', '/auth', '/print'];
 
 /** AI search / answer-engine crawlers explicitly welcomed on public pages. */
 const AI_CRAWLERS = [
