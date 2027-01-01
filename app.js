@@ -35,6 +35,9 @@ const invoiceRoutes = require('./routes/invoice.routes');
 const publicRoutes = require('./routes/public.routes');
 const paymentsRoutes = require('./routes/payments.routes');
 const adminRoutes = require('./routes/admin.routes');
+const adminOpsRoutes = require('./routes/admin.ops.routes');
+const adminAnalyticsRoutes = require('./routes/admin.analytics.routes');
+const platformConfig = require('./services/platformConfig.service');
 const printRoutes = require('./routes/print.routes');
 const teamRoutes = require('./routes/team.routes');
 
@@ -318,16 +321,46 @@ function createApp() {
   // API v1
   const api = express.Router();
   api.get('/health', healthHandler);
+  if (api) {
+    // Load published platform config early (non-blocking; defaults are used until it resolves).
+    platformConfig.initPlatformConfig().catch(() => {});
+  }
+  // Maintenance mode: blocks owner/customer app APIs while keeping admin, auth, public links,
+  // health checks and Paystack webhooks reachable.
+  api.use((req, res, next) => {
+    const settings = platformConfig.getSettings();
+    if (!settings || !settings.maintenance || !settings.maintenance.enabled) return next();
+    const url = req.originalUrl || req.url || '';
+    const allowed =
+      url.startsWith('/api/v1/admin') ||
+      url.startsWith('/api/v1/auth') ||
+      url.startsWith('/api/v1/public') ||
+      url.startsWith('/api/v1/health') ||
+      url.startsWith('/api/v1/payments/webhook');
+    if (allowed) return next();
+    return next(
+      new AppError(
+        503,
+        'MAINTENANCE',
+        settings.maintenance.message || 'Receipts.online is undergoing scheduled maintenance. Please try again shortly.'
+      )
+    );
+  });
   api.use('/auth', authLimiter, authRoutes);
   api.use('/users', requireAuth, usersRoutes);
-  api.use('/buyer', requireAuth, requireOwner, buyerRoutes);
+  api.use('/buyer', requireAuth, requireOwner, (req, res, next) => {
+    if (!platformConfig.getFeatureFlag('buyerWalletEnabled')) {
+      return next(new AppError(503, 'FEATURE_DISABLED', 'My receipts is temporarily unavailable. Please try again shortly.'));
+    }
+    return next();
+  }, buyerRoutes);
   api.use('/business', requireAuth, businessRoutes);
   api.use('/invoices', requireAuth, invoiceRoutes);
   api.use('/team', requireAuth, teamRoutes);
   api.use('/public', publicLimiter, publicRoutes);
   api.use('/print', publicLimiter, printRoutes);
   api.use('/payments', paymentsRoutes);
-  api.use('/admin', requireAuth, adminRoutes);
+  api.use('/admin', requireAuth, adminRoutes, adminOpsRoutes, adminAnalyticsRoutes);
   api.use((req, res, next) => next(new AppError(404, 'NOT_FOUND', 'We could not find what you were looking for.')));
   app.use('/api/v1', generalLimiter, api);
 

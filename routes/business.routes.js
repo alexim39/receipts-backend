@@ -14,6 +14,7 @@ const { normalizePhone } = require('../utils/phone');
 const { businessJson, buildSignatureSnapshot } = require('../utils/signature');
 const { uploadBusinessImage, cleanupReplacedMedia } = require('../utils/storage');
 const { canUse, resolveEntitlements } = require('../services/entitlements');
+const { logAudit } = require('../utils/audit');
 const { canUseTemplate, templateById, requiredPlanLabel } = require('../utils/templates');
 const onlinePayments = require('../services/onlinePayment.service');
 const {
@@ -214,6 +215,16 @@ router.put(
   asyncHandler(async (req, res) => {
     const body = req.body;
     let business = await BusinessProfile.findOne({ userId: req.user._id });
+    const auditBefore = business
+      ? {
+          businessName: business.businessName || '',
+          layoutStyle: business.templateConfig ? business.templateConfig.layoutStyle : null,
+          hasLogo: !!business.logoUrl,
+          hasStamp: !!business.stampOrSignatureUrl,
+          automatedReminders: !!business.automatedReminders,
+          onlinePaymentsEnabled: business.onlinePaymentsEnabled !== false,
+        }
+      : null;
 
     // Premium-template gating: selecting a Pro/Business design requires the matching effective plan
     // (Pro, Business, or an active Pro trial for Pro designs). A downgraded account may keep an
@@ -344,6 +355,25 @@ router.put(
       await req.user.save();
     }
 
+    await logAudit({
+      actor: req.user,
+      action: 'business.update',
+      entityType: 'BusinessProfile',
+      entityId: business._id,
+      ownerUserId: req.user._id,
+      businessId: business._id,
+      before: auditBefore,
+      after: {
+        businessName: business.businessName || '',
+        layoutStyle: business.templateConfig ? business.templateConfig.layoutStyle : null,
+        hasLogo: !!business.logoUrl,
+        hasStamp: !!business.stampOrSignatureUrl,
+        automatedReminders: !!business.automatedReminders,
+        onlinePaymentsEnabled: business.onlinePaymentsEnabled !== false,
+      },
+      meta: { signatureChanged },
+    });
+
     res.json({ business: businessJson(req.user, business) });
   })
 );
@@ -449,6 +479,17 @@ router.post(
       { $set: { [`businessSnapshot.${field}`]: business[field] } }
     );
 
+    await logAudit({
+      actor: req.user,
+      action: 'business.media.upload',
+      entityType: 'BusinessProfile',
+      entityId: business._id,
+      ownerUserId: req.user._id,
+      businessId: business._id,
+      before: { kind, url: oldUrl || null },
+      after: { kind, url: business[field] },
+      meta: { provider: uploaded.provider },
+    });
     res.status(201).json({ kind, url: business[field], size: processed.length, provider: uploaded.provider });
   })
 );
@@ -470,6 +511,17 @@ router.delete(
     if (oldUrl) await cleanupReplacedMedia({ oldUrl, newUrl: null });
     // Existing invoices stop showing the removed image too.
     await Invoice.updateMany({ businessId: business._id, isDraft: false }, { $set: { [`businessSnapshot.${field}`]: null } });
+    await logAudit({
+      actor: req.user,
+      action: 'business.media.remove',
+      entityType: 'BusinessProfile',
+      entityId: business._id,
+      ownerUserId: req.user._id,
+      businessId: business._id,
+      before: { kind, url: oldUrl },
+      after: { kind, url: null },
+      meta: {},
+    });
     res.json({ business: businessJson(req.user, business) });
   })
 );

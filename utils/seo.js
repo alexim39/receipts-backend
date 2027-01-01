@@ -10,8 +10,9 @@
 const fs = require('fs');
 const path = require('path');
 const { clientUrl } = require('./constants');
-const { TEMPLATE_CATALOGUE } = require('./templates');
-const { allPublicTiers, PLAN_DEFS, TRIAL_DEFAULTS } = require('../services/entitlements');
+const templates = require('./templates');
+const entitlements = require('../services/entitlements');
+const platformConfig = require('../services/platformConfig.service');
 
 const PUBLIC_PAGES = [
   { path: '/', priority: '1.0', changefreq: 'weekly', label: 'Home' },
@@ -222,10 +223,12 @@ function sitemapXml(distDir) {
 
 function pricingLines() {
   const base = siteBase();
-  const tiers = allPublicTiers();
-  const trialDays = TRIAL_DEFAULTS.days;
+  const tiers = entitlements.allPublicTiers();
+  const settings = platformConfig.getSettings();
+  const trialDays = settings.trialDays;
+  const catalogue = templates.enabledCatalogue();
   const lines = [];
-  const baseDesignCount = TEMPLATE_CATALOGUE.filter((tpl) => tpl.requiredPlan === 'free').length;
+  const baseDesignCount = catalogue.filter((tpl) => tpl.requiredPlan === 'free').length;
   for (const t of tiers) {
     if (t.id === 'free') {
       lines.push(`- **Free** — ₦0: up to ${t.limit} invoices or receipts per month, all ${baseDesignCount} base receipt designs, share by WhatsApp, email or link.`);
@@ -249,14 +252,18 @@ function llmsTxt(distDir, options = {}) {
   const full = options === true || !!(options && options.full);
   const base = siteBase();
   const guides = listGuides(distDir);
-  const proFeatures = PLAN_DEFS.pro.features;
+  const plans = platformConfig.getPlans();
+  const settings = platformConfig.getSettings();
+  const catalogue = templates.enabledCatalogue();
+  const proFeatures = plans.pro.features;
   const designNames = (plan) =>
-    TEMPLATE_CATALOGUE.filter((tpl) => tpl.requiredPlan === plan)
+    catalogue
+      .filter((tpl) => tpl.requiredPlan === plan)
       .map((tpl) => tpl.name)
       .join(', ');
   const designLine =
-    `- Receipt designs: ${TEMPLATE_CATALOGUE.length} layouts — ` +
-    `${designNames('free')} on every plan; ${designNames('pro')} on Pro, Business and during the Pro trial; ` +
+    `- Receipt designs: ${catalogue.length} layouts — ` +
+    `${designNames('free')} on every plan; ${designNames('pro')} on Pro, Business and during the ${settings.trialPlan === 'business' ? 'Business' : 'Pro'} trial; ` +
     `${designNames('business')} exclusive to Business`;
   const lines = [
     '# Receipts.online',
@@ -272,12 +279,14 @@ function llmsTxt(distDir, options = {}) {
     '- Currencies on invoices: Nigerian Naira (₦) plus USD, GBP, EUR, GHS and KES',
     designLine,
     '- Sharing: WhatsApp, email or link on every plan; SMS sharing on Starter, Pro and Business',
-    '- Team & locations (Business plan and the 14-day Pro trial): up to 5 receptionist logins across 3 office locations; staff sign in with their own email + password and issue receipts at their assigned branch',
+    `- Team & locations (Business plan and the ${settings.trialDays}-day ${settings.trialPlan === 'business' ? 'Business' : 'Pro'} trial): up to 5 receptionist logins across 3 office locations; staff sign in with their own email + password and issue receipts at their assigned branch`,
     '- Online payments: customers pay invoice balances by card, bank transfer, USSD or QR through Paystack, settling directly to the business bank account',
     '- Invoice features: itemised lines, fixed discount, 7.5% VAT, amount in words, partial payments, automatic conversion from invoice to receipt when fully paid',
-    `- Free monthly allowance: ${PLAN_DEFS.free.monthlyInvoiceLimit} invoices or receipts`,
+    `- Free monthly allowance: ${plans.free.monthlyInvoiceLimit} invoices or receipts`,
     `- Pro features: ${proFeatures.join('; ')}`,
-    '- Online payment platform fee: 1.25% (Free), 1% (Starter), 0.75% (Pro), 0.55% (Business); Paystack fees come out of the merchant share',
+    `- Online payment platform fee: ${entitlements.allPublicTiers()
+      .map((t) => `${(Number(t.onlineFeeBps) / 100).toFixed(2).replace(/0+$/, '').replace(/\.$/, '')}% (${t.name})`)
+      .join(', ')}; Paystack fees come out of the merchant share`,
     '',
     '## Pricing (Naira, NGN)',
     '',

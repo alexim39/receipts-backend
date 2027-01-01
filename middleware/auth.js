@@ -13,6 +13,9 @@ async function requireAuth(req, res, next) {
     const payload = verifyAccessToken(token);
     const user = await User.findById(payload.sub);
     if (!user || user.deletedAt) throw new AppError(401, 'UNAUTHORIZED', 'Please log in to continue.');
+    if (user.accountStatus === 'suspended') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Contact support for help.');
+    }
     req.user = user;
 
     if (isStaff(user)) {
@@ -56,8 +59,8 @@ async function optionalAuth(req, res, next) {
     const [scheme, token] = header.split(' ');
     if (scheme === 'Bearer' && token) {
       const payload = verifyAccessToken(token);
-      const user = await User.findById(payload.sub).select('_id deletedAt').lean();
-      if (user && !user.deletedAt) req.user = user;
+      const user = await User.findById(payload.sub).select('_id deletedAt accountStatus').lean();
+      if (user && !user.deletedAt && user.accountStatus !== 'suspended') req.user = user;
     }
   } catch {
     // Ignore invalid/expired tokens — analytics requests are always allowed anonymously.

@@ -72,6 +72,7 @@ async function loadActorContext(user) {
     ownerUser &&
     !business.deletedAt &&
     !ownerUser.deletedAt &&
+    ownerUser.accountStatus !== 'suspended' &&
     user.staffStatus !== 'disabled' &&
     teamEnabled
   );

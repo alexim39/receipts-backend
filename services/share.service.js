@@ -1,6 +1,13 @@
 const { clientUrl } = require('../utils/constants');
 const { formatMoney } = require('../utils/money');
 const { escapeHtml } = require('../utils/ogMeta');
+const platformConfig = require('./platformConfig.service');
+
+function renderShareTemplate(template, vars) {
+  return String(template || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, key) =>
+    Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key] ?? '') : ''
+  );
+}
 
 function docTypeLabel(invoice) {
   return invoice.documentType === 'RECEIPT' ? 'Receipt' : 'Invoice';
@@ -49,11 +56,15 @@ function emailContent(invoice) {
   const total = formatMoney(invoice.grandTotalMinor || 0, code);
   const balance = formatMoney(invoice.balanceDueMinor || 0, code);
 
-  const subject = `${label} ${number} from ${business} — ${total}`;
+  const tpl = platformConfig.getNotificationTemplates();
+  const vars = { business, customer: customerName, customerName, docLabel: label, label, number, total, balance, link };
+  const subject = renderShareTemplate(tpl.shareEmailSubject, vars) || `${label} ${number} from ${business} — ${total}`;
+  const intro = renderShareTemplate(tpl.shareEmailIntro, vars) || `Here is your ${label} #${number} from ${business}.`;
+
   const text = [
     `Hello ${customerName},`,
     '',
-    `Here is your ${label} #${number} from ${business}.`,
+    intro,
     `Total: ${total}`,
     invoice.status === 'PAID' ? 'Status: Paid' : `Balance due: ${balance}`,
     '',
@@ -83,7 +94,7 @@ function emailContent(invoice) {
     <img src="${escapeHtml(clientUrl())}/assets/logo.png" alt="Receipts.online" height="30" style="height:30px;width:auto;display:block;margin-bottom:14px">
     <h2 style="margin:0 0 4px;color:#008751">${escapeHtml(business)}</h2>
     <p style="margin:0 0 16px;color:#475569">${escapeHtml(label)} #${escapeHtml(number)}</p>
-    <p style="margin:0 0 16px">Hello ${escapeHtml(customerName)}, here is your ${escapeHtml(label.toLowerCase())}.</p>
+    <p style="margin:0 0 16px">Hello ${escapeHtml(customerName)}, ${escapeHtml(intro)}</p>
     <table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px">
       <thead><tr>
         <th style="text-align:left;padding:6px;border-bottom:2px solid #008751">Item</th>

@@ -86,6 +86,13 @@ const userSchema = new mongoose.Schema(
     finalizeLockId: { type: String, default: '' },
     /** Soft-delete marker: set when the owner deletes their account (row anonymized + retained for audit/records). */
     deletedAt: { type: Date, default: null },
+    /** Admin account controls: suspended accounts cannot sign in or use existing sessions. */
+    accountStatus: { type: String, enum: ['active', 'suspended'], default: 'active', index: true },
+    suspendedAt: { type: Date, default: null },
+    suspendedReason: { type: String, default: '', maxlength: 300 },
+    suspendedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    /** Admin per-user entitlement overrides (features/limits, optional expiry) applied on top of the plan. */
+    entitlementOverrides: { type: mongoose.Schema.Types.Mixed, default: null },
   },
   { timestamps: true }
 );

@@ -76,6 +76,7 @@ router.patch(
   asyncHandler(async (req, res) => {
     const user = req.user;
     const { fullName, email, largeTextMode } = req.body;
+    const before = { fullName: user.fullName || '', email: user.email || '', largeTextMode: !!user.largeTextMode };
     if (isStaff(user) && email !== undefined) {
       throw new AppError(403, 'STAFF_FORBIDDEN', 'Only the business owner can change the account email. Your login email is managed by your employer.');
     }
@@ -115,6 +116,19 @@ router.patch(
       }
       throw err;
     }
+    await logAudit({
+      actor: user,
+      action: 'account.update',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      before,
+      after: { fullName: user.fullName || '', email: user.email || '', largeTextMode: !!user.largeTextMode },
+      meta: {
+        emailChanged: (before.email || '') !== (user.email || ''),
+        fullNameChanged: before.fullName !== (user.fullName || ''),
+      },
+    });
     res.json({ user: await safeUserFor(user) });
   })
 );
@@ -170,6 +184,15 @@ router.post(
     user.emailVerified = true;
     user.emailVerifiedAt = new Date();
     await user.save();
+    await logAudit({
+      actor: user,
+      action: 'account.email_verified',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      before: { emailVerified: false },
+      after: { emailVerified: true },
+    });
     res.json({ user: await safeUserFor(user) });
   })
 );
@@ -193,6 +216,14 @@ router.post(
     await user.save();
     await revokeAllForUser(user._id);
     const tokens = await issueSession(user);
+    await logAudit({
+      actor: user,
+      action: 'account.password_change',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      meta: { staff: isStaff(user) },
+    });
     res.json({ user: await safeUserFor(user), ...tokens });
   })
 );
@@ -248,10 +279,21 @@ router.post(
     if (owner) {
       throw new AppError(409, 'PHONE_TAKEN', 'That phone number is already used by another account.');
     }
+    const previousPhone = user.phone;
     user.phone = user.otpNewPhone;
     user.otpNewPhone = undefined;
     user.phoneVerified = true;
     await user.save();
+    await logAudit({
+      actor: user,
+      action: 'account.phone_change',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      before: { phone: previousPhone },
+      after: { phone: user.phone },
+      meta: {},
+    });
     res.json({ user: await safeUserFor(user) });
   })
 );

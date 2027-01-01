@@ -92,8 +92,12 @@ async function rotateRefresh(rawToken) {
   }
 
   const user = await User.findById(claimed.userId);
-  if (!user) {
+  if (!user || user.deletedAt) {
     throw new AppError(401, 'SESSION_EXPIRED', 'Your session has expired. Please log in again.');
+  }
+  if (user.accountStatus === 'suspended') {
+    await RefreshToken.updateMany({ userId: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
+    throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Contact support for help.');
   }
 
   const newRefreshToken = signRefreshToken(user._id);

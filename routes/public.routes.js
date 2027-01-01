@@ -56,10 +56,20 @@ router.get(
   })
 );
 
+/* GET /api/v1/public/platform — live announcement / maintenance / feature flags */
+router.get(
+  '/platform',
+  asyncHandler(async (req, res) => {
+    const platformConfig = require('../services/platformConfig.service');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(platformConfig.getPublicPlatformConfig());
+  })
+);
+
 /** Build the public payload + live plan-dependent flags (footer visibility, online pay button). */
 async function publicPayloadFor(invoice) {
   const owner = await User.findById(invoice.userId)
-    .select('plan planRenewsAt planPeriod trialEndsAt trialStartedAt trialUsedAt')
+    .select('plan planRenewsAt planPeriod trialEndsAt trialStartedAt trialUsedAt entitlementOverrides accountStatus')
     .lean();
   const showFooter = owner ? !resolveEntitlements(owner).features.hideFooter : true;
   const canPayOnline = await onlinePayments.canPayInvoiceOnline(invoice);

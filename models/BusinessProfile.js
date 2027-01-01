@@ -113,6 +113,10 @@ const businessProfileSchema = new mongoose.Schema(
     locations: { type: [locationSchema], default: [] },
     /** Soft-delete marker (account deletion anonymizes the profile but keeps the row). */
     deletedAt: { type: Date, default: null },
+    /** Admin verification of the business profile (RC/details reviewed). */
+    verifiedAt: { type: Date, default: null },
+    verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    verificationNote: { type: String, default: '', maxlength: 300 },
   },
   {
     timestamps: true,

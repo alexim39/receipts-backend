@@ -1,21 +1,16 @@
 const User = require('../models/User');
 const Invoice = require('../models/Invoice');
 const {
-  FREE_MONTHLY_LIMIT,
   PRO_PERIOD_DAYS,
-  TRIAL_DAYS,
-  TRIAL_PLAN,
-  TRIAL_SMS_FAIR_USE,
   SOFT_DELETE_RETENTION_DAYS,
   PAID_PLAN_IDS,
   currencySymbol,
-  proPriceNgn,
-  proPriceMinor,
 } = require('../utils/constants');
 const { monthRangeWAT, todayWAT, addDays } = require('../utils/dates');
 const { AppError } = require('../utils/AppError');
 const { publicTemplateCatalogue } = require('../utils/templates');
 const entitlements = require('./entitlements');
+const platformConfig = require('./platformConfig.service');
 
 /** Count finalized (non-draft) invoices created in the current WAT month. */
 async function countMonthlyFinalized(userId, now = new Date()) {
@@ -80,11 +75,14 @@ async function ensureQuota(user, now = new Date()) {
 async function startTrialIfEligible(user, now = new Date()) {
   if (!user) return false;
   if (String(process.env.TRIAL_DISABLED || '').toLowerCase() === 'true') return false;
+  const settings = platformConfig.getSettings();
+  if (!settings.trialEnabled) return false;
   if (user.plan !== 'free') return false;
   if (user.trialUsedAt || user.trialEndsAt) return false;
+  const trialDays = Number.isFinite(Number(settings.trialDays)) && Number(settings.trialDays) > 0 ? Math.round(Number(settings.trialDays)) : 14;
   user.trialUsedAt = true;
   user.trialStartedAt = now;
-  user.trialEndsAt = new Date(now.getTime() + TRIAL_DAYS * 86400000);
+  user.trialEndsAt = new Date(now.getTime() + trialDays * 86400000);
   await user.save();
   return true;
 }
@@ -377,37 +375,42 @@ async function runDailyMaintenance(now = new Date()) {
 function pricingPayload(paymentsConfigured) {
   const currency = 'NGN';
   const symbol = currencySymbol(currency);
+  const settings = platformConfig.getSettings();
+  const plans = platformConfig.getPlans();
+  const free = plans.free;
+  const pro = plans.pro;
   return {
     free: {
-      name: 'Free',
-      limit: FREE_MONTHLY_LIMIT,
-      priceMinor: 0,
-      priceNgn: 0,
+      name: free.name,
+      limit: free.monthlyInvoiceLimit,
+      priceMinor: entitlements.tierPriceMinor('free', 'monthly'),
+      priceNgn: entitlements.tierPriceNgn('free', 'monthly'),
       currency,
       currencySymbol: symbol,
       period: 'month',
-      features: entitlements.PLAN_DEFS.free.features,
+      features: free.features,
     },
     pro: {
-      name: 'Pro',
-      limit: null,
-      priceMinor: proPriceMinor(),
-      priceNgn: proPriceNgn(),
+      name: pro.name,
+      limit: pro.monthlyInvoiceLimit,
+      priceMinor: entitlements.tierPriceMinor('pro', 'monthly'),
+      priceNgn: entitlements.tierPriceNgn('pro', 'monthly'),
       currency,
       currencySymbol: symbol,
       period: 'month',
-      features: entitlements.PLAN_DEFS.pro.features,
+      features: pro.features,
     },
     tiers: entitlements.allPublicTiers(),
     templates: publicTemplateCatalogue(),
     trial: {
-      enabled: String(process.env.TRIAL_DISABLED || '').toLowerCase() !== 'true',
-      days: TRIAL_DAYS,
-      plan: TRIAL_PLAN,
-      smsFairUse: TRIAL_SMS_FAIR_USE,
+      enabled: !!settings.trialEnabled,
+      days: settings.trialDays,
+      plan: settings.trialPlan,
+      smsFairUse: settings.trialSmsFairUse,
     },
+    platform: platformConfig.getPublicPlatformConfig(),
     paymentsConfigured: !!paymentsConfigured,
-    supportWhatsapp: process.env.SUPPORT_WHATSAPP || '',
+    supportWhatsapp: settings.supportWhatsapp || process.env.SUPPORT_WHATSAPP || '',
   };
 }
 

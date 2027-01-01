@@ -25,6 +25,8 @@ const {
 const { isProd } = require('../utils/constants');
 const { expireIfNeeded, startTrialIfEligible } = require('../services/plan.service');
 const { promoteIfConfigured } = require('../utils/admin');
+const { logAudit } = require('../utils/audit');
+const platformConfig = require('../services/platformConfig.service');
 
 const channelField = z.enum(['sms', 'email']).optional();
 
@@ -130,6 +132,9 @@ router.post(
   otpLimiter,
   validate({ body: registerSchema }),
   asyncHandler(async (req, res) => {
+    if (!platformConfig.getFeatureFlag('signupEnabled')) {
+      throw new AppError(403, 'SIGNUP_DISABLED', 'New sign-ups are temporarily paused. Please try again later.');
+    }
     const { fullName, phone, password, email, attribution } = req.body;
 
     let user = await User.findOne({ phone, deletedAt: null });
@@ -186,6 +191,14 @@ router.post(
       ...(otp.channel === 'email' ? { emailHint: maskEmail(user.email) } : {}),
       ...devOtpField(otp.devOtp),
     });
+    await logAudit({
+      actor: user,
+      action: 'auth.register',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      meta: { channel: otp.channel || 'sms', hasEmail: !!email },
+    });
   })
 );
 
@@ -201,15 +214,23 @@ router.post(
 
     await verifyOtp(user, code, 'verify');
     user.phoneVerified = true;
+    user.lastLoginAt = new Date();
     await user.save();
     await promoteIfConfigured(user);
-    // Every new account gets the one-time 14-day Pro trial from sign-up (first successful
+    // Every new account gets the one-time Pro trial from sign-up (first successful
     // verification) — all app features are unlocked immediately, no invoice required.
-    // After 14 days the account simply resolves to Free unless a paid tier was chosen.
     await startTrialIfEligible(user);
 
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });
+    await logAudit({
+      actor: user,
+      action: 'auth.login',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      meta: { method: 'verify_otp' },
+    });
   })
 );
 
@@ -248,7 +269,25 @@ router.post(
     const user = await findByIdentifier(identifier);
     const ok = await bcrypt.compare(password, user ? user.passwordHash : getDummyPasswordHash());
     if (!user || !ok) {
+      await logAudit({
+        actorType: 'public',
+        actorName: String(identifier || '').slice(0, 80),
+        action: 'auth.login_failed',
+        entityType: 'User',
+        meta: { reason: 'invalid_credentials' },
+      });
       throw new AppError(401, 'INVALID_CREDENTIALS', 'That phone/email or password is not correct.');
+    }
+    if (user.accountStatus === 'suspended') {
+      await logAudit({
+        actor: user,
+        action: 'auth.login_blocked',
+        entityType: 'User',
+        entityId: user._id,
+        ownerUserId: user._id,
+        meta: { reason: 'account_suspended' },
+      });
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Contact support for help.');
     }
 
     if (isStaff(user)) {
@@ -272,6 +311,15 @@ router.post(
       await user.save();
       const tokens = await issueSession(user);
       res.json({ user: safeUser(user, { ownerUser: ctx.ownerUser, business: ctx.business }), ...tokens });
+      await logAudit({
+        actor: user,
+        action: 'auth.login',
+        entityType: 'User',
+        entityId: user._id,
+        ownerUserId: ctx.ownerUser ? ctx.ownerUser._id : user._id,
+        businessId: ctx.business ? ctx.business._id : null,
+        meta: { method: 'password', accountType: 'staff' },
+      });
       return;
     }
 
@@ -290,8 +338,18 @@ router.post(
 
     await expireIfNeeded(user);
     await promoteIfConfigured(user);
+    user.lastLoginAt = new Date();
+    await user.save();
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });
+    await logAudit({
+      actor: user,
+      action: 'auth.login',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      meta: { method: 'password' },
+    });
   })
 );
 
@@ -329,12 +387,16 @@ router.post(
     const { phone, code } = req.body;
     const user = await User.findOne({ phone });
     if (!user) throw new AppError(400, 'OTP_INVALID', 'That code is not valid. Please request a new code.');
+    if (user.accountStatus === 'suspended') {
+      throw new AppError(403, 'ACCOUNT_SUSPENDED', 'This account is suspended. Contact support for help.');
+    }
     if (isStaff(user)) {
       throw new AppError(403, 'STAFF_EMAIL_LOGIN_ONLY', 'Staff accounts sign in with their email address and password.');
     }
 
     await verifyOtp(user, code, 'login');
     user.phoneVerified = true;
+    user.lastLoginAt = new Date();
     await user.save();
     await expireIfNeeded(user);
     await promoteIfConfigured(user);
@@ -343,6 +405,14 @@ router.post(
 
     const tokens = await issueSession(user);
     res.json({ user: safeUser(user), ...tokens });
+    await logAudit({
+      actor: user,
+      action: 'auth.login',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      meta: { method: 'otp' },
+    });
   })
 );
 
@@ -418,6 +488,14 @@ router.post(
     user.mustChangePassword = false;
     await user.save();
     await revokeAllForUser(user._id);
+    await logAudit({
+      actor: user,
+      action: 'auth.password_reset',
+      entityType: 'User',
+      entityId: user._id,
+      ownerUserId: user._id,
+      meta: { method: 'reset_otp' },
+    });
 
     res.json({ reset: true });
   })

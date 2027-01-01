@@ -21,13 +21,21 @@ const { publicLink } = require('./share.service');
 const { escapeHtml } = require('../utils/ogMeta');
 const { isProd } = require('../utils/constants');
 const { maskPhone } = require('../utils/phone');
+const platformConfig = require('./platformConfig.service');
 
 function docNumber(inv) {
   if (inv.documentType === 'RECEIPT') return inv.receiptNumber || inv.invoiceNumber || '';
   return inv.invoiceNumber || '';
 }
 
-function reminderEmailContent(inv) {
+/** Replace {{token}} placeholders in admin-managed notification templates. */
+function renderTemplate(template, vars) {
+  return String(template || '').replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_, key) => {
+    return Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key] ?? '') : '';
+  });
+}
+
+function reminderVars(inv) {
   const snap = inv.businessSnapshot || {};
   const code = snap.currencyCode || 'NGN';
   const business = snap.businessName || 'Your supplier';
@@ -35,41 +43,35 @@ function reminderEmailContent(inv) {
   const number = docNumber(inv);
   const balance = formatMoney(inv.balanceDueMinor || 0, code);
   const duePart = inv.dueDate ? `The payment is due on ${inv.dueDate}.` : '';
+  const dueSuffix = inv.dueDate ? ` is due on ${inv.dueDate}` : ' is still unpaid';
   const link = publicLink(inv);
-  const subject = `Payment reminder: ${number} from ${business} — ${balance} due`;
+  return { business, customer: customerName, customerName, number, balance, duePart, dueSuffix, link, businessName: business };
+}
 
-  const text = [
-    `Hello ${customerName},`,
-    '',
-    `This is a friendly reminder that ${number} from ${business} has an outstanding balance of ${balance}. ${duePart}`.trim(),
-    '',
-    `View the invoice and pay here: ${link}`,
-    '',
-    'Thank you,',
-    business,
-  ].join('\n');
-
+function reminderEmailContent(inv) {
+  const vars = reminderVars(inv);
+  const tpl = platformConfig.getNotificationTemplates();
+  const subject = renderTemplate(tpl.reminderEmailSubject, vars);
+  const text = renderTemplate(tpl.reminderEmailBody, vars);
+  const link = vars.link;
   const html = `<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:0 auto;color:#0F172A;background:#FFFFFF;padding:24px;border-radius:12px;border:1px solid #E2E8F0">
-    <h2 style="margin:0 0 6px;color:#008751">${escapeHtml(business)}</h2>
-    <p style="margin:0 0 16px;color:#475569">Payment reminder for ${escapeHtml(number)}</p>
-    <p style="margin:0 0 12px">Hello ${escapeHtml(customerName)},</p>
-    <p style="margin:0 0 12px">This is a friendly reminder that <strong>${escapeHtml(number)}</strong> has an outstanding balance of <strong>${escapeHtml(balance)}</strong>. ${escapeHtml(duePart)}</p>
+    <h2 style="margin:0 0 6px;color:#008751">${escapeHtml(vars.business)}</h2>
+    <p style="margin:0 0 16px;color:#475569">Payment reminder for ${escapeHtml(vars.number)}</p>
+    <p style="margin:0 0 12px">Hello ${escapeHtml(vars.customer)},</p>
+    <p style="margin:0 0 12px">This is a friendly reminder that <strong>${escapeHtml(vars.number)}</strong> has an outstanding balance of <strong>${escapeHtml(vars.balance)}</strong>. ${escapeHtml(vars.duePart)}</p>
+    <p style="margin:12px 0 0;white-space:pre-line">${escapeHtml(text)}</p>
     <p style="margin:20px 0 0">
       <a href="${escapeHtml(link)}" style="display:inline-block;background:#008751;color:#FFFFFF;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:bold">View invoice &amp; pay</a>
     </p>
     <p style="margin:16px 0 0;font-size:12px;color:#64748B">Or open this link: ${escapeHtml(link)}</p>
   </div>`;
-
   return { subject, text, html };
 }
 
 function reminderSmsText(inv) {
-  const snap = inv.businessSnapshot || {};
-  const code = snap.currencyCode || 'NGN';
-  const business = snap.businessName || 'Your supplier';
-  const balance = formatMoney(inv.balanceDueMinor || 0, code);
-  const duePart = inv.dueDate ? ` is due on ${inv.dueDate}` : ' is still unpaid';
-  return `Payment reminder: Invoice ${inv.invoiceNumber || ''} from ${business} for ${balance}${duePart}. View & pay: ${publicLink(inv)}`;
+  const vars = reminderVars(inv);
+  const tpl = platformConfig.getNotificationTemplates();
+  return renderTemplate(tpl.reminderSms, vars);
 }
 
 /** Reserve a dedupe slot before sending (returns null when this reminder was already handled). */
@@ -95,6 +97,7 @@ async function processAutomatedReminders(now = new Date()) {
   };
 
   if (String(process.env.AUTOMATED_REMINDERS_DISABLED || '').toLowerCase() === 'true') return summary;
+  if (!platformConfig.getFeatureFlag('automatedRemindersEnabled')) return summary;
 
   const today = todayWAT(now);
   const soon = addDays(today, 3);
@@ -121,7 +124,9 @@ async function processAutomatedReminders(now = new Date()) {
     BusinessProfile.find({ _id: { $in: businessIds } })
       .select('userId businessName automatedReminders')
       .lean(),
-    User.find({ _id: { $in: userIds } }).select('plan planRenewsAt planPeriod trialEndsAt trialStartedAt trialUsedAt reminderSmsMonth reminderSmsUsed').lean(),
+    User.find({ _id: { $in: userIds } })
+      .select('plan planRenewsAt planPeriod trialEndsAt trialStartedAt trialUsedAt reminderSmsMonth reminderSmsUsed entitlementOverrides accountStatus')
+      .lean(),
   ]);
   const businessById = new Map(businesses.map((b) => [String(b._id), b]));
   const userById = new Map(users.map((u) => [String(u._id), u]));

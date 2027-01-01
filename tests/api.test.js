@@ -2328,6 +2328,433 @@ describe('Admin API & admin app', () => {
     expect(moneyAudit.body.items.some((a) => String(a.action).startsWith('team.'))).toBe(false);
   });
 
+  it('publishes and rolls back platform pricing, templates, trial and feature settings', async () => {
+    const prevAdmins = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = `${prevAdmins || ''},platform-admin@example.com`;
+    let admin;
+    try {
+      admin = await registerAndVerify({ email: 'platform-admin@example.com', fullName: 'Platform Admin' });
+    } finally {
+      process.env.ADMIN_EMAILS = prevAdmins;
+    }
+    const current = await api().get('/api/v1/admin/platform/config').set(auth(admin.token));
+    expect(current.status).toBe(200);
+    const cfg = current.body.config;
+    expect(cfg.plans.starter.monthlyPriceNgn).toBe(1000);
+    expect(cfg.templates).toHaveLength(10);
+    expect(Array.isArray(current.body.revisions)).toBe(true);
+
+    // Baseline publish first so we can always roll back to the default behaviour.
+    const baseline = await api()
+      .put('/api/v1/admin/platform/config')
+      .set(auth(admin.token))
+      .send({ plans: cfg.plans, templates: cfg.templates, settings: cfg.settings, note: 'baseline defaults' });
+    expect(baseline.status).toBe(200);
+    const baseVersion = baseline.body.config.version;
+    expect(baseVersion).toBeGreaterThanOrEqual(1);
+
+    try {
+      const modifiedPlans = {
+        ...cfg.plans,
+        starter: {
+          ...cfg.plans.starter,
+          monthlyPriceNgn: 1200,
+          annualPriceNgn: 12000,
+          features: ['Updated starter feature list'],
+          entitlements: { ...cfg.plans.starter.entitlements, reminderSmsPerMonth: 35 },
+        },
+      };
+      const modifiedTemplates = cfg.templates.map((t) => (t.id === 'thermal-pos' ? { ...t, enabled: false } : t));
+      const modifiedSettings = {
+        ...cfg.settings,
+        trialDays: 10,
+        supportWhatsapp: '2348000001111',
+        announcement: { ...cfg.settings.announcement, enabled: true, message: 'Platform announcement live', type: 'info' },
+        featureFlags: { ...cfg.settings.featureFlags, teamManagementEnabled: false },
+        notificationTemplates: { ...cfg.settings.notificationTemplates, reminderSms: 'Reminder {{number}} {{link}}' },
+      };
+      const pub = await api()
+        .put('/api/v1/admin/platform/config')
+        .set(auth(admin.token))
+        .send({ plans: modifiedPlans, templates: modifiedTemplates, settings: modifiedSettings, note: 'Price + trial review' });
+      expect(pub.status).toBe(200);
+      expect(pub.body.config.version).toBe(baseVersion + 1);
+      expect(pub.body.revisions.some((r) => r.version === baseVersion + 1 && r.note === 'Price + trial review')).toBe(true);
+
+      const pricing = await api().get('/api/v1/public/pricing');
+      expect(pricing.status).toBe(200);
+      const starter = pricing.body.tiers.find((t) => t.id === 'starter');
+      expect(starter.priceNgn).toBe(1200);
+      expect(starter.annualPriceNgn).toBe(12000);
+      expect(starter.entitlements).toBeUndefined();
+      expect(starter.features).toEqual(['Updated starter feature list']);
+      expect(starter.reminderSmsPerMonth).toBe(35);
+      expect(pricing.body.trial.days).toBe(10);
+      expect(pricing.body.supportWhatsapp).toBe('2348000001111');
+      expect(pricing.body.templates.some((t) => t.id === 'thermal-pos')).toBe(false);
+      expect(pricing.body.templates).toHaveLength(9);
+      expect(pricing.body.platform.announcement.message).toBe('Platform announcement live');
+
+      const platform = await api().get('/api/v1/public/platform');
+      expect(platform.status).toBe(200);
+      expect(platform.body.announcement.enabled).toBe(true);
+      expect(platform.body.featureFlags.teamManagementEnabled).toBe(false);
+
+      // Trial entitlements reflect the published settings (10 days) and the team kill-switch.
+      const owner = await registerAndVerify({ fullName: 'Trial Setting Owner' });
+      const me = await api().get('/api/v1/auth/me').set(auth(owner.token));
+      expect(me.body.user.entitlements.trial.days).toBe(10);
+      expect(me.body.user.entitlements.isTrial).toBe(true);
+      expect(me.body.user.entitlements.features.teamManagement).toBe(false);
+
+      // Revision detail + audit trail
+      const rev = await api().get(`/api/v1/admin/platform/revisions/${baseVersion + 1}`).set(auth(admin.token));
+      expect(rev.status).toBe(200);
+      expect(rev.body.revision.settings.trialDays).toBe(10);
+      const adminAudit = await api().get('/api/v1/admin/audit').set(auth(admin.token));
+      expect(adminAudit.body.items.some((a) => a.action === 'platform.config.publish')).toBe(true);
+    } finally {
+      const rollback = await api()
+        .post('/api/v1/admin/platform/config/rollback')
+        .set(auth(admin.token))
+        .send({ version: baseVersion, note: 'restore defaults after test' });
+      expect(rollback.status).toBe(200);
+    }
+
+    const restoredPricing = await api().get('/api/v1/public/pricing');
+    expect(restoredPricing.body.tiers.find((t) => t.id === 'starter').priceNgn).toBe(1000);
+    expect(restoredPricing.body.templates).toHaveLength(10);
+    expect(restoredPricing.body.trial.days).toBe(14);
+    const restoredPlatform = await api().get('/api/v1/public/platform');
+    expect(restoredPlatform.body.featureFlags.teamManagementEnabled).toBe(true);
+  });
+
+  it('manages account security, per-user overrides, business moderation, buyer summary and the audit explorer', async () => {
+    const prevAdmins = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = `${prevAdmins || ''},ops-admin@example.com`;
+    let admin;
+    try {
+      admin = await registerAndVerify({ email: 'ops-admin@example.com', fullName: 'Ops Admin' });
+    } finally {
+      process.env.ADMIN_EMAILS = prevAdmins;
+    }
+    const owner = await registerAndVerify({ fullName: 'Security Owner', email: `sec.owner.${Date.now()}@example.com` });
+    await setupBusiness(owner.token, { businessName: 'Security Prints' });
+    const ownerId = owner.user.id;
+
+    // Detail now includes full business details, buyer summary, entitlements and overrides.
+    const detail0 = await api().get(`/api/v1/admin/users/${ownerId}`).set(auth(admin.token));
+    expect(detail0.status).toBe(200);
+    expect(detail0.body.business).toMatchObject({
+      businessName: 'Security Prints',
+      automatedReminders: false,
+      onlinePaymentsEnabled: true,
+      verified: false,
+    });
+    expect(detail0.body.business.templateConfig.layoutStyle).toBe('classic-booklet');
+    expect(detail0.body.business.templateConfig.bankDetails.accountNumberLast4).toBe('5678');
+    expect(JSON.stringify(detail0.body.business)).not.toContain('1012345678');
+    expect(detail0.body.buyer).toMatchObject({ emailVerified: false, walletEnabled: true });
+    expect(detail0.body.entitlements.plan).toBe('free');
+
+    // Verify email/phone manually
+    const verify = await api().post(`/api/v1/admin/users/${ownerId}/verify-contact`).set(auth(admin.token)).send({ email: true });
+    expect(verify.status).toBe(200);
+    expect(verify.body.emailVerified).toBe(true);
+    const detail1 = await api().get(`/api/v1/admin/users/${ownerId}`).set(auth(admin.token));
+    expect(detail1.body.user.emailVerified).toBe(true);
+    expect(detail1.body.buyer.emailVerified).toBe(true);
+
+    // Per-user overrides apply live to /auth/me and can be cleared.
+    const future = new Date(Date.now() + 7 * 86400000).toISOString();
+    const setOv = await api()
+      .post(`/api/v1/admin/users/${ownerId}/overrides`)
+      .set(auth(admin.token))
+      .send({
+        features: { teamManagement: true, onlineFeeBps: 42 },
+        monthlyInvoiceLimit: 77,
+        reminderSmsPerMonth: 250,
+        expiresAt: future,
+        note: 'Goodwill credit',
+      });
+    expect(setOv.status).toBe(200);
+    const meOverridden = await api().get('/api/v1/auth/me').set(auth(owner.token));
+    expect(meOverridden.body.user.entitlements.limits).toMatchObject({ monthlyInvoices: 77, reminderSmsPerMonth: 250 });
+    expect(meOverridden.body.user.entitlements.features).toMatchObject({ teamManagement: true, onlineFeeBps: 42 });
+    expect(meOverridden.body.user.entitlements.overrides.applied).toBe(true);
+    expect(meOverridden.body.user.entitlements.overrides.note).toBe('Goodwill credit');
+    const clearOv = await api().delete(`/api/v1/admin/users/${ownerId}/overrides`).set(auth(admin.token));
+    expect(clearOv.status).toBe(200);
+    const meCleared = await api().get('/api/v1/auth/me').set(auth(owner.token));
+    expect(meCleared.body.user.entitlements.limits.reminderSmsPerMonth).toBe(20); // trial fair use
+    expect(meCleared.body.user.entitlements.overrides).toBeUndefined();
+
+    // Suspend blocks existing sessions, refresh and sign-in; reactivate restores access.
+    const suspended = await api().post(`/api/v1/admin/users/${ownerId}/suspend`).set(auth(admin.token)).send({ reason: 'Risk review' });
+    expect(suspended.status).toBe(200);
+    const blockedMe = await api().get('/api/v1/auth/me').set(auth(owner.token));
+    expect(blockedMe.status).toBe(403);
+    expect(blockedMe.body.error.code).toBe('ACCOUNT_SUSPENDED');
+    const blockedLogin = await api().post('/api/v1/auth/login').send({ identifier: owner.normalizedPhone, password: owner.password });
+    expect(blockedLogin.status).toBe(403);
+    expect(blockedLogin.body.error.code).toBe('ACCOUNT_SUSPENDED');
+    const blockedRefresh = await api().post('/api/v1/auth/refresh').send({ refreshToken: owner.refreshToken });
+    expect(blockedRefresh.status).toBe(401);
+    const listSuspended = await api().get('/api/v1/admin/users').query({ q: 'Security Owner', status: 'suspended' }).set(auth(admin.token));
+    expect(listSuspended.body.items.some((u) => u.id === ownerId && u.accountStatus === 'suspended')).toBe(true);
+    const reactivated = await api().post(`/api/v1/admin/users/${ownerId}/reactivate`).set(auth(admin.token));
+    expect(reactivated.status).toBe(200);
+
+    // Re-login, revoke sessions and force password reset.
+    const login1 = await api().post('/api/v1/auth/login').send({ identifier: owner.normalizedPhone, password: owner.password });
+    expect(login1.status).toBe(200);
+    const revoke = await api().post(`/api/v1/admin/users/${ownerId}/revoke-sessions`).set(auth(admin.token)).send({});
+    expect(revoke.status).toBe(200);
+    expect(revoke.body.revoked).toBeGreaterThanOrEqual(1);
+    const refreshAfterRevoke = await api().post('/api/v1/auth/refresh').send({ refreshToken: login1.body.refreshToken });
+    expect(refreshAfterRevoke.status).toBe(401);
+    const login2 = await api().post('/api/v1/auth/login').send({ identifier: owner.normalizedPhone, password: owner.password });
+    expect(login2.status).toBe(200);
+    const force = await api().post(`/api/v1/admin/users/${ownerId}/force-password-reset`).set(auth(admin.token));
+    expect(force.status).toBe(200);
+    const login3 = await api().post('/api/v1/auth/login').send({ identifier: owner.normalizedPhone, password: owner.password });
+    expect(login3.status).toBe(200);
+    expect(login3.body.user.mustChangePassword).toBe(true);
+
+    // Business moderation flags
+    const flags = await api()
+      .patch(`/api/v1/admin/users/${ownerId}/business`)
+      .set(auth(admin.token))
+      .send({ verified: true, verificationNote: 'RC checked', onlinePaymentsEnabled: false, automatedReminders: true });
+    expect(flags.status).toBe(200);
+    expect(flags.body.business).toMatchObject({ verified: true, onlinePaymentsEnabled: false, automatedReminders: true, verificationNote: 'RC checked' });
+    const detail2 = await api().get(`/api/v1/admin/users/${ownerId}`).set(auth(admin.token));
+    expect(detail2.body.business.verified).toBe(true);
+
+    // Admin data export (attachment JSON)
+    const exp = await api().get(`/api/v1/admin/users/${ownerId}/export`).set(auth(admin.token));
+    expect(exp.status).toBe(200);
+    expect(exp.headers['content-disposition']).toContain('attachment');
+    expect(exp.text).toContain('Security Owner');
+    expect(exp.text).toContain('Security Prints');
+
+    // Unified audit explorer includes admin actions and auth activity, with CSV export.
+    const explorer = await api().get('/api/v1/admin/audit/explorer').query({ userId: ownerId, limit: 100 }).set(auth(admin.token));
+    expect(explorer.status).toBe(200);
+    expect(explorer.body.items.some((r) => r.action === 'admin.user.suspend' && r.source === 'admin')).toBe(true);
+    expect(explorer.body.items.some((r) => r.action === 'auth.login')).toBe(true);
+    const explorerCsv = await api().get('/api/v1/admin/audit/explorer').query({ userId: ownerId, format: 'csv' }).set(auth(admin.token));
+    expect(explorerCsv.status).toBe(200);
+    expect(explorerCsv.headers['content-type']).toContain('text/csv');
+    expect(explorerCsv.text.split('\n')[0]).toContain('when,source,category,actor,actorType,action');
+
+    // Admin soft delete + anonymization
+    const del = await api().delete(`/api/v1/admin/users/${ownerId}`).set(auth(admin.token)).send({});
+    expect(del.status).toBe(200);
+    const loginDeleted = await api().post('/api/v1/auth/login').send({ identifier: owner.normalizedPhone, password: owner.password });
+    expect(loginDeleted.status).toBe(401);
+    const detailDeleted = await api().get(`/api/v1/admin/users/${ownerId}`).set(auth(admin.token));
+    expect(detailDeleted.status).toBe(200);
+    expect(detailDeleted.body.user.deletedAt).toBeTruthy();
+    expect(detailDeleted.body.user.fullName).toBe('Deleted account');
+  });
+
+  it('supports invoice support actions, claims, CSV export, billing/payout lists, reminders and queue retries', async () => {
+    const prevAdmins = process.env.ADMIN_EMAILS;
+    process.env.ADMIN_EMAILS = `${prevAdmins || ''},works-admin@example.com`;
+    let admin;
+    try {
+      admin = await registerAndVerify({ email: 'works-admin@example.com', fullName: 'Works Admin' });
+    } finally {
+      process.env.ADMIN_EMAILS = prevAdmins;
+    }
+    const owner = await registerAndVerify({ fullName: 'Ops Receipts Owner' });
+    await setupBusiness(owner.token, { businessName: 'Ops Prints' });
+    const created = await createInvoice(owner.token, {
+      customer: { name: 'Ops Customer', phone: '08032000001', email: 'ops.customer@example.com', address: '' },
+      items: [{ description: 'Banner', quantity: 1, unitPriceMinor: 500000 }],
+      discountMinor: 0,
+      vatRate: 0,
+    });
+    expect(created.status).toBe(201);
+    const invoiceId = created.body.invoice.id;
+    const invoiceNumber = created.body.invoice.invoiceNumber;
+    const paid = await api()
+      .post(`/api/v1/invoices/${invoiceId}/payments`)
+      .set(auth(owner.token))
+      .send({ amountMinor: 200000, method: 'cash' });
+    expect(paid.status).toBe(201);
+    const paymentId = paid.body.invoice.payments.find((p) => p.type === 'payment')._id;
+    expect(paymentId).toBeTruthy();
+
+    // Admin detail + PDF? (detail only; PDF relies on chromium not needed)
+    const detail = await api().get(`/api/v1/admin/invoices/${invoiceId}`).set(auth(admin.token));
+    expect(detail.status).toBe(200);
+    expect(detail.body.invoice.invoiceNumber).toBe(invoiceNumber);
+    expect(detail.body.owner.id).toBe(owner.user.id);
+    expect(detail.body.publicUrl).toContain('/v/');
+    expect(Array.isArray(detail.body.audit)).toBe(true);
+
+    // Link lifecycle
+    const revoked = await api().post(`/api/v1/admin/invoices/${invoiceId}/revoke-link`).set(auth(admin.token));
+    expect(revoked.status).toBe(200);
+    expect(revoked.body.invoice.shareRevoked).toBe(true);
+    const regen = await api().post(`/api/v1/admin/invoices/${invoiceId}/regenerate-link`).set(auth(admin.token));
+    expect(regen.status).toBe(200);
+    expect(regen.body.invoice.shareRevoked).toBe(false);
+
+    // Reverse the partial payment
+    const reversed = await api()
+      .post(`/api/v1/admin/invoices/${invoiceId}/payments/${paymentId}/reverse`)
+      .set(auth(admin.token))
+      .send({ note: 'Recorded by mistake' });
+    expect(reversed.status).toBe(200);
+    const afterReverse = await api().get(`/api/v1/admin/invoices/${invoiceId}`).set(auth(admin.token));
+    expect(afterReverse.body.invoice.amountPaidMinor).toBe(0);
+    expect(afterReverse.body.invoice.status).toBe('UNPAID');
+
+    // Payment claim flag + resolve
+    await Invoice.updateOne({ _id: invoiceId }, { $set: { paymentClaimedAt: new Date() } });
+    const claims = await api().get('/api/v1/admin/invoices').query({ claimed: '1', q: invoiceNumber }).set(auth(admin.token));
+    expect(claims.status).toBe(200);
+    expect(claims.body.items.some((i) => i.id === invoiceId && i.paymentClaimed === true)).toBe(true);
+    const resolvedClaim = await api().post(`/api/v1/admin/invoices/${invoiceId}/claim/resolve`).set(auth(admin.token)).send({ note: 'Checked' });
+    expect(resolvedClaim.status).toBe(200);
+    expect(resolvedClaim.body.invoice.paymentClaimedAt).toBeNull();
+
+    // Soft delete + restore + CSV export
+    const softDel = await api().delete(`/api/v1/admin/invoices/${invoiceId}`).set(auth(admin.token)).send({});
+    expect(softDel.status).toBe(200);
+    expect(softDel.body.invoice.isDeleted).toBe(true);
+    const restored = await api().post(`/api/v1/admin/invoices/${invoiceId}/restore`).set(auth(admin.token)).send({});
+    expect(restored.status).toBe(200);
+    expect(restored.body.invoice.isDeleted).toBe(false);
+    const csv = await api().get('/api/v1/admin/invoices/export.csv').query({ q: invoiceNumber }).set(auth(admin.token));
+    expect(csv.status).toBe(200);
+    expect(csv.headers['content-type']).toContain('text/csv');
+    expect(csv.text).toContain(invoiceNumber);
+    expect(csv.text.split('\n')[0]).toContain('Branch');
+
+    // Billing: plan order list + verify an amount-due-zero order
+    await endTrial(owner);
+    const PlanOrder = mongoose.model('PlanOrder');
+    const order = await PlanOrder.create({
+      reference: `RO-TEST-${Date.now()}`,
+      userId: owner.user.id,
+      changeType: 'upgrade',
+      fromTier: 'free',
+      fromPeriod: 'monthly',
+      toTier: 'starter',
+      toPeriod: 'monthly',
+      listPriceMinor: 100000,
+      creditMinor: 100000,
+      amountDueMinor: 0,
+      periodDays: 30,
+      currency: 'NGN',
+      status: 'pending',
+    });
+    const orders = await api().get('/api/v1/admin/billing/plan-orders').query({ q: 'Ops Receipts Owner' }).set(auth(admin.token));
+    expect(orders.status).toBe(200);
+    expect(orders.body.items.some((o) => o.id === String(order._id) && o.amountDueMinor === 0)).toBe(true);
+    const verifiedOrder = await api().post(`/api/v1/admin/billing/plan-orders/${order._id}/verify`).set(auth(admin.token));
+    expect(verifiedOrder.status).toBe(200);
+    expect(verifiedOrder.body.order.status).toBe('applied');
+    const ownerAfter = await User.findById(owner.user.id).lean();
+    expect(ownerAfter.plan).toBe('starter');
+
+    // Payout accounts list + local status toggle (no Paystack subaccount in test)
+    const PaymentAccount = mongoose.model('PaymentAccount');
+    const business = await BusinessProfile.findOne({ userId: owner.user.id }).lean();
+    const acct = await PaymentAccount.create({
+      userId: owner.user.id,
+      businessId: business._id,
+      provider: 'paystack',
+      status: 'active',
+      subaccountCode: '',
+      businessName: 'Ops Prints',
+      bankName: 'Zenith Bank',
+      bankCode: '057',
+      accountNumber: '0123456789',
+      accountName: 'Ops Prints',
+      feeBpsAtSync: 100,
+    });
+    const accounts = await api().get('/api/v1/admin/billing/payment-accounts').query({ q: 'Ops Prints' }).set(auth(admin.token));
+    expect(accounts.status).toBe(200);
+    expect(accounts.body.items.find((a) => a.id === String(acct._id))).toMatchObject({
+      accountNumberLast4: '6789',
+      status: 'active',
+      currentFeeBps: 100,
+      feeMismatch: false,
+    });
+    expect(JSON.stringify(accounts.body)).not.toContain('0123456789');
+    const disabled = await api()
+      .post(`/api/v1/admin/billing/payment-accounts/${acct._id}/status`)
+      .set(auth(admin.token))
+      .send({ status: 'disabled' });
+    expect(disabled.status).toBe(200);
+    expect(disabled.body.account.status).toBe('disabled');
+
+    // Reminders: failed email reminder can be retried (console email fallback in test)
+    await Invoice.updateOne({ _id: invoiceId, status: { $ne: 'PAID' } }, { $set: { status: 'PARTIAL', amountPaidMinor: 100000, balanceDueMinor: 400000 } });
+    const reminder = await ReminderLog.create({
+      userId: owner.user.id,
+      businessId: business._id,
+      invoiceId,
+      kind: 'overdue',
+      channel: 'email',
+      status: 'failed',
+      error: 'simulated failure',
+      dedupeKey: `test-retry-${Date.now()}`,
+    });
+    const reminders = await api().get('/api/v1/admin/reminders').query({ status: 'failed', q: 'Ops Receipts Owner' }).set(auth(admin.token));
+    expect(reminders.status).toBe(200);
+    expect(reminders.body.items.some((r) => r.id === String(reminder._id))).toBe(true);
+    expect(reminders.body.counts).toHaveProperty('failed');
+    const retried = await api().post(`/api/v1/admin/reminders/${reminder._id}/retry`).set(auth(admin.token));
+    expect(retried.status).toBe(200);
+    expect(retried.body.reminder.status).toBe('sent');
+    const remindersAfter = await api().get('/api/v1/admin/reminders').query({ q: 'Ops Receipts Owner', limit: 5 }).set(auth(admin.token));
+    expect(remindersAfter.body.smsUsage).toHaveProperty('month');
+    const sweep = await api().post('/api/v1/admin/reminders/run').set(auth(admin.token));
+    expect(sweep.status).toBe(200);
+    expect(sweep.body.summary).toHaveProperty('candidates');
+
+    // Background job + webhook retry actions
+    const Job = mongoose.model('Job');
+    const job = await Job.create({ type: 'email.send', payload: { tag: 'test' }, status: 'failed', attempts: 5, lastError: 'boom' });
+    const jobRetry = await api().post(`/api/v1/admin/jobs/${job._id}/retry`).set(auth(admin.token));
+    expect(jobRetry.status).toBe(200);
+    expect(jobRetry.body.job.status).toBe('pending');
+    expect(jobRetry.body.job.attempts).toBe(0);
+    const WebhookEvent = mongoose.model('WebhookEvent');
+    const hook = await WebhookEvent.create({
+      eventId: `evt_test_retry_${Date.now()}`,
+      type: 'charge.success',
+      status: 'failed',
+      attempts: 3,
+      lastError: 'network',
+      payload: { event: 'charge.success', data: { reference: `ref_noop_${Date.now()}`, metadata: { purpose: 'noop-test' } } },
+    });
+    const hookRetry = await api().post(`/api/v1/admin/webhooks/${hook._id}/retry`).set(auth(admin.token));
+    expect(hookRetry.status).toBe(200);
+    expect(hookRetry.body.processed).toBe(true);
+    expect(hookRetry.body.event.status).toBe('processed');
+
+    // Decision-support analytics endpoint returns live data + advice grounded in the test data
+    const analytics = await api().get('/api/v1/admin/analytics').query({ days: 30 }).set(auth(admin.token));
+    expect(analytics.status).toBe(200);
+    expect(analytics.body.rangeDays).toBe(30);
+    expect(Array.isArray(analytics.body.trends.daily)).toBe(true);
+    expect(analytics.body.trends.daily).toHaveLength(30);
+    expect(analytics.body.finance.collections.some((c) => c.currency === 'NGN')).toBe(true);
+    expect(Array.isArray(analytics.body.product.featureAdoption)).toBe(true);
+    expect(Array.isArray(analytics.body.advice)).toBe(true);
+    expect(analytics.body.advice.length).toBeGreaterThan(0);
+    expect(analytics.body.advice[0]).toHaveProperty('recommendation');
+    expect(analytics.body.advice[0]).toHaveProperty('severity');
+    expect(analytics.body.product.searchMisses).toBeDefined();
+  });
+
   it('serves the Angular admin app at /admin and keeps it out of search engines', async () => {
     const page = await api().get('/admin');
     expect(page.status).toBe(200);

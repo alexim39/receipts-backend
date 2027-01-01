@@ -33,7 +33,10 @@ const { getPublicState, plainPayments } = require('./invoice.service');
 
 const SUPPORTED_CURRENCY = 'NGN';
 
+const platformConfig = require('./platformConfig.service');
+
 function onlinePaymentsGloballyEnabled() {
+  if (!platformConfig.getFeatureFlag('onlinePaymentsEnabled')) return false;
   return String(process.env.ONLINE_PAYMENTS_ENABLED || 'true').toLowerCase() !== 'false';
 }
 
@@ -257,6 +260,7 @@ async function connectPaymentAccount(user, { bankCode, accountNumber, bankName }
     bankCode: code,
     accountNumber: number,
     accountName: accountName.slice(0, 160),
+    feeBpsAtSync: ent.features.onlineFeeBps,
     connectedAt: new Date(),
   };
 

@@ -18,6 +18,8 @@ const paymentAccountSchema = new mongoose.Schema(
     bankCode: { type: String, trim: true, default: '', maxlength: 20 },
     accountNumber: { type: String, trim: true, default: '', maxlength: 20 },
     accountName: { type: String, trim: true, default: '', maxlength: 160 },
+    /** Plan online fee (basis points) last pushed to the Paystack subaccount — used to flag fee drift. */
+    feeBpsAtSync: { type: Number, default: null },
     connectedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }
