@@ -29,13 +29,31 @@ const locationUpdateSchema = z.object({
 
 const locationIdSchema = z.object({ id: z.string().trim().min(1).max(40) });
 
-const staffCreateSchema = z.object({
-  fullName: z.string().trim().min(2, 'Enter the staff member’s full name').max(120, 'Name is too long'),
-  email: z.string().trim().toLowerCase().email('Enter a valid email address').max(120),
-  phone: optionalPhone,
-  locationIds: z.array(z.string().trim().min(1)).min(1, 'Choose at least one location').max(10),
-  password: z.string().min(8, 'Temporary password must be at least 8 characters').max(100),
-});
+const staffEmailField = z.preprocess((value) => {
+  if (value === undefined || value === null) return undefined;
+  const cleaned = String(value).trim().toLowerCase();
+  return cleaned === '' ? undefined : cleaned;
+}, z.string().email('Enter a valid email address').max(120).optional());
+
+const staffCreateSchema = z
+  .object({
+    fullName: z.string().trim().min(2, 'Enter the staff member’s full name').max(120, 'Name is too long'),
+    email: staffEmailField,
+    phone: optionalPhone,
+    locationIds: z.array(z.string().trim().min(1)).min(1, 'Choose at least one location').max(10),
+    password: z.string().min(8, 'Temporary password must be at least 8 characters').max(100),
+    /** When true the backend generates a login-only email from the staff name + branch + business name. */
+    generateEmail: z.boolean().optional().default(false),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.generateEmail && !data.email) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['email'],
+        message: 'Enter an email address — it is their login',
+      });
+    }
+  });
 
 const staffUpdateSchema = z
   .object({

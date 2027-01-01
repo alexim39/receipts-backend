@@ -19,6 +19,7 @@ import invoiceService from '../services/invoice.service.js';
 import constants from '../utils/constants.js';
 import notifications from '../services/notification.service.js';
 import acquisition from '../utils/acquisition.js';
+import staffEmail from '../utils/staffEmail.js';
 
 const { computeTotals, summarizePayments, formatMoney } = money;
 const { amountToWords } = words;
@@ -1182,5 +1183,45 @@ describe('server-side PDF helpers', () => {
     expect(pdf.pdfCacheKey({ ...invoice, status: 'UNPAID' })).not.toBe(k1);
     expect(pdf.pdfCacheKey({ ...invoice, receiptNumber: 'RCT-0003' })).not.toBe(k1);
     expect(pdf.pdfCacheKey(invoice, { signature: { displayName: 'Adeola Stores' } })).not.toBe(k1);
+  });
+});
+
+describe('Auto-generated staff login emails', () => {
+  it('builds short login-only emails from first name, branch and business name', () => {
+    expect(
+      staffEmail.buildStaffEmailBase({ fullName: 'Ada Okafor', branchName: 'Lekki Branch', businessName: 'Visual Prints Ltd' })
+    ).toBe('ada.lekki@visualprints.receipts.online');
+    expect(
+      staffEmail.buildStaffEmailBase({
+        fullName: 'Chinedu Ọkafor',
+        branchName: 'Aba Road Office',
+        businessName: 'Chinedu & Sons Building Materials',
+      })
+    ).toBe('chinedu.abaroad@chinedusons.receipts.online');
+    // Missing branch → first name only; missing business → fixed staff domain
+    expect(
+      staffEmail.buildStaffEmailBase({ fullName: 'Ada Okafor', branchName: '', businessName: 'Visual Prints Ltd' })
+    ).toBe('ada@visualprints.receipts.online');
+    expect(
+      staffEmail.buildStaffEmailBase({ fullName: 'Ada Okafor', branchName: 'Lekki Branch', businessName: '' })
+    ).toBe('ada.lekki@staff.receipts.online');
+    // Length caps keep addresses short
+    expect(
+      staffEmail.buildStaffEmailBase({
+        fullName: 'Alexanderthegreat Okafor',
+        branchName: 'Verylongbranchname office',
+        businessName: 'Verylongbusinessname Enterprises Limited',
+      })
+    ).toBe('alexanderthe.verylongbranch@verylongbusinessname.receipts.online');
+    expect(staffEmail.buildStaffEmailBase({ fullName: '!!!', branchName: '!!!', businessName: '' })).toBe(
+      'staff@staff.receipts.online'
+    );
+    // Collision suffix goes on the local part only
+    expect(staffEmail.withNumberSuffix('ada.lekki@visualprints.receipts.online', 1)).toBe(
+      'ada.lekki@visualprints.receipts.online'
+    );
+    expect(staffEmail.withNumberSuffix('ada.lekki@visualprints.receipts.online', 2)).toBe(
+      'ada.lekki2@visualprints.receipts.online'
+    );
   });
 });
