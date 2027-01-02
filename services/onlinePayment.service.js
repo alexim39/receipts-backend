@@ -149,6 +149,51 @@ async function listBankOptions() {
   }
 }
 
+/**
+ * Resolve (and validate) a Nigerian bank account name with Paystack.
+ * Shared by the payout-account connect flow and the printed invoice bank-details form
+ * (/settings/mirror), which auto-fills the account name as soon as bank + 10-digit NUBAN are known.
+ * Never creates a Paystack subaccount or saves anything.
+ */
+async function resolveBankAccountName({ bankCode, accountNumber }) {
+  const code = String(bankCode || '').trim();
+  const number = String(accountNumber || '').trim();
+  if (!code) {
+    throw new AppError(422, 'VALIDATION_ERROR', 'Choose your bank.', {
+      fields: { bankCode: 'Choose your bank' },
+    });
+  }
+  if (!/^\d{10}$/.test(number)) {
+    throw new AppError(422, 'VALIDATION_ERROR', 'Enter a valid 10-digit account number.', {
+      fields: { accountNumber: 'Enter a valid 10-digit account number' },
+    });
+  }
+
+  let resolved;
+  try {
+    resolved = await paystack.resolveAccount(number, code);
+  } catch (err) {
+    if (err instanceof paystack.PaystackError && [400, 404, 422].includes(err.httpStatus)) {
+      throw new AppError(422, 'VALIDATION_ERROR', "We couldn't verify that account number for the selected bank. Check the bank and 10-digit account number and try again.", {
+        fields: { accountNumber: 'Check the bank and account number and try again' },
+      });
+    }
+    throw mapProviderError(err);
+  }
+
+  const accountName = String((resolved && resolved.account_name) || '').trim();
+  if (!accountName) {
+    throw new AppError(422, 'VALIDATION_ERROR', "We couldn't verify that account number for the selected bank. Check the bank and 10-digit account number and try again.", {
+      fields: { accountNumber: 'Check the bank and account number and try again' },
+    });
+  }
+  return {
+    bankCode: code,
+    accountNumber: number,
+    accountName: accountName.slice(0, 160),
+  };
+}
+
 async function connectPaymentAccount(user, { bankCode, accountNumber, bankName }) {
   if (!onlinePaymentsReady()) {
     throw new AppError(503, 'PAYMENTS_NOT_CONFIGURED', "Online payments aren't set up yet. Please try again later or contact support.");
@@ -850,6 +895,7 @@ module.exports = {
   ownerViewPaymentAccount,
   getPaymentAccountSummary,
   listBankOptions,
+  resolveBankAccountName,
   connectPaymentAccount,
   disconnectPaymentAccount,
   loadPaymentContext,

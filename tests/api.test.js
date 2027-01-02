@@ -3690,6 +3690,57 @@ describe('Online invoice payments (Paystack split)', () => {
     expect(audit.body.items[0]).toMatchObject({ action: 'payment_flag.resolve', targetId: extraFlag.id });
     expect(audit.body.items[0].meta).toMatchObject({ reference: 'roip_recon_extra', resolution: 'refunded' });
   }, 60000);
+
+  it('resolves an account name with Paystack for printed invoice bank details without connecting a payout account', async () => {
+    const u = await registerAndVerify();
+    await setupBusiness(u.token);
+    const calls = mockPaystack(({ method, path, search }) => {
+      if (method === 'GET' && path === '/bank/resolve') {
+        expect(search).toContain('account_number=0123456789');
+        expect(search).toContain('bank_code=057');
+        return { status: true, data: { account_name: 'CHINEDU AND SONS LIMITED', account_number: '0123456789' } };
+      }
+      throw new Error(`Unexpected Paystack call: ${method} ${path}`);
+    });
+
+    const resolved = await api()
+      .post('/api/v1/business/bank/resolve')
+      .set(auth(u.token))
+      .send({ bankCode: '057', accountNumber: '0123456789' });
+    expect(resolved.status).toBe(200);
+    expect(resolved.body).toEqual({ bankCode: '057', accountNumber: '0123456789', accountName: 'CHINEDU AND SONS LIMITED' });
+    expect(calls.length).toBe(1);
+    // Name lookup only — no subaccount was created and no payout account is saved.
+    const acct = await api().get('/api/v1/business/payment-account').set(auth(u.token));
+    expect(acct.status).toBe(200);
+    expect(acct.body.paymentAccount).toBeNull();
+
+    // Invalid account number fails validation before calling Paystack.
+    const bad = await api()
+      .post('/api/v1/business/bank/resolve')
+      .set(auth(u.token))
+      .send({ bankCode: '057', accountNumber: '12345' });
+    expect(bad.status).toBe(422);
+    expect(calls.length).toBe(1);
+
+    // Sign-in required.
+    const unauth = await api().post('/api/v1/business/bank/resolve').send({ bankCode: '057', accountNumber: '0123456789' });
+    expect(unauth.status).toBe(401);
+
+    // A provider rejection (unknown account/bank mismatch) becomes a friendly 422 on the account number field.
+    mockPaystack(({ method, path }) => {
+      if (method === 'GET' && path === '/bank/resolve') {
+        return { httpStatus: 422, json: { status: false, message: 'Could not resolve account name. Check parameters' } };
+      }
+      throw new Error(`Unexpected Paystack call: ${method} ${path}`);
+    });
+    const rejected = await api()
+      .post('/api/v1/business/bank/resolve')
+      .set(auth(u.token))
+      .send({ bankCode: '057', accountNumber: '0000000000' });
+    expect(rejected.status).toBe(422);
+    expect(rejected.body.error.fields.accountNumber).toMatch(/Check the bank and account number/);
+  }, 60000);
 });
 
 describe('Plan upgrades — fair unused-time credit & idempotent Paystack activation', () => {

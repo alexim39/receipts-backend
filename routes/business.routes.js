@@ -5,7 +5,7 @@ const BusinessProfile = require('../models/BusinessProfile');
 const Invoice = require('../models/Invoice');
 const { validate } = require('../middleware/validate');
 const { requireOwner } = require('../middleware/auth');
-const { moneyLimiter } = require('../middleware/rateLimit');
+const { moneyLimiter, bankResolveLimiter } = require('../middleware/rateLimit');
 const { loadActorContext } = require('../services/team.service');
 const { idempotency } = require('../middleware/idempotency');
 const { asyncHandler } = require('../utils/asyncHandler');
@@ -145,6 +145,14 @@ const paymentAccountSchema = z.object({
     .trim()
     .regex(/^\d{10}$/, 'Enter a valid 10-digit account number like 0123456789'),
   bankName: z.string().trim().max(120).optional().default(''),
+});
+
+const bankResolveSchema = z.object({
+  bankCode: z.string().trim().min(1, 'Choose your bank').max(12, 'Choose your bank'),
+  accountNumber: z
+    .string()
+    .trim()
+    .regex(/^\d{10}$/, 'Enter a valid 10-digit account number like 0123456789'),
 });
 
 const mediaSchema = z.object({
@@ -545,6 +553,18 @@ router.get(
   requireOwner,
   asyncHandler(async (req, res) => {
     res.json(await onlinePayments.listBankOptions());
+  })
+);
+
+/* POST /api/v1/business/bank/resolve — Paystack account-name lookup for bank details forms (owner only).
+   Returns { bankCode, accountNumber, accountName }; does not connect a payout account or save anything. */
+router.post(
+  '/bank/resolve',
+  requireOwner,
+  bankResolveLimiter,
+  validate({ body: bankResolveSchema }),
+  asyncHandler(async (req, res) => {
+    res.json(await onlinePayments.resolveBankAccountName(req.body));
   })
 );
 

@@ -110,6 +110,16 @@ const invoiceLimiter = makeLimiter({
   keyGenerator: userOrIpKey,
 });
 
+// Paystack bank-account name lookups (printed invoice bank details on /settings/mirror).
+// Generous enough for retries while typing, but caps provider calls per user.
+const bankResolveLimiter = makeLimiter({
+  windowMs: HOUR_MS,
+  limit: envNumber('RATE_LIMIT_BANK_RESOLVE_PER_HOUR', 60),
+  code: 'BANK_LOOKUP_RATE_LIMITED',
+  message: 'Too many account lookups. Please wait a little and try again.',
+  keyGenerator: userOrIpKey,
+});
+
 // Money-changing actions (record/reverse payments, payout account changes, checkout/upgrade starts).
 const moneyLimiter = makeLimiter({
   windowMs: HOUR_MS,
@@ -128,6 +138,7 @@ module.exports = {
   emailLimiter,
   pdfLimiter,
   invoiceLimiter,
+  bankResolveLimiter,
   moneyLimiter,
   makeLimiter,
   userOrIpKey,
