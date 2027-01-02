@@ -1292,6 +1292,19 @@ describe('Account settings, email sharing, export & deletion', () => {
         expect(home.text).toContain('name="twitter:image" content="https://receipts.online/og/home.png"');
         expect(home.text).toContain('name="twitter:image:alt"');
       }
+      // CSP: the Help tutorial's YouTube poster (i.ytimg.com) and click-to-play iframe
+      // (youtube-nocookie.com) are allowed, and inline bootstrap scripts emitted into prerendered
+      // routes (e.g. /help's load/error listeners) are hash-allowed for every built HTML file.
+      const help = await api().get('/help');
+      expect(help.status).toBe(200);
+      const csp = String(help.headers['content-security-policy'] || '');
+      expect(csp).toContain('https://i.ytimg.com');
+      expect(csp).toContain("frame-src 'self' https://www.youtube-nocookie.com");
+      const inlineBootstrap = help.text.match(/<script[^>]*>(window\.__jsaction_bootstrap[\s\S]*?)<\/script>/);
+      if (inlineBootstrap) {
+        const hash = crypto.createHash('sha256').update(inlineBootstrap[1], 'utf8').digest('base64');
+        expect(csp).toContain(`'sha256-${hash}'`);
+      }
       // Known app routes are served with noindex headers; unknown paths return a real 404.
       const dash = await api().get('/dashboard');
       expect(dash.status).toBe(200);

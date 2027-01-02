@@ -128,9 +128,11 @@ async function ensureDefaultOgImage() {
 }
 
 /**
- * SHA-256 hashes of executable inline <script> blocks in the built Angular index files
- * (Angular emits a small inline event-dispatch contract + jsaction bootstrap). Allowing them by
- * hash keeps `script-src 'self'` strict while preventing CSP violations on prerendered pages.
+ * SHA-256 hashes of executable inline <script> blocks in every built/prerendered HTML file
+ * (Angular emits a small inline event-dispatch contract + jsaction bootstrap whose allowed event
+ * list can vary per route — e.g. /help also listens for load/error on the tutorial poster).
+ * Scanning all built HTML keeps `script-src 'self'` strict while preventing CSP violations on
+ * prerendered pages and dev rebuilds.
  */
 const inlineScriptHashesCache = new Map();
 function inlineScriptHashesFor(file) {
@@ -165,12 +167,32 @@ function inlineScriptHashesFor(file) {
   return result;
 }
 
+function builtHtmlFiles(dir, depth = 0, acc = []) {
+  if (depth > 5) return acc;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return acc;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name === 'assets') continue;
+      builtHtmlFiles(full, depth + 1, acc);
+    } else if (entry.isFile() && /\.html$/i.test(entry.name)) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
 function inlineScriptCspSources() {
   const dir = frontendDistDir();
   if (!dir) return '';
   const all = new Set();
-  for (const name of ['index.html', 'index.csr.html']) {
-    for (const hash of inlineScriptHashesFor(path.join(dir, name))) all.add(hash);
+  for (const file of builtHtmlFiles(dir)) {
+    for (const hash of inlineScriptHashesFor(file)) all.add(hash);
   }
   return [...all].map((hash) => `'sha256-${hash}'`).join(' ');
 }
@@ -183,8 +205,11 @@ function createApp() {
   // Allow receipt images from Cloudinary (business logos, stamps/signatures) under the strict CSP.
   // `connect-src` must include Cloudinary too: the Angular service worker re-fetches <img> requests
   // through fetch(), which is governed by connect-src (otherwise it falls back to default-src 'self').
+  // `img-src`/`frame-src` allow the Help page's click-to-play YouTube tutorial: the poster comes
+  // from i.ytimg.com and the player is only embedded (after a click) via privacy-enhanced
+  // youtube-nocookie.com. No other third-party frames or images are permitted.
   // Inline scripts emitted by the Angular build are allowed by their SHA-256 hashes (recomputed when
-  // the built index files change, so dev rebuilds never leave stale hashes behind).
+  // the built HTML files change, so dev rebuilds never leave stale hashes behind).
   const cspDefaults = helmet.contentSecurityPolicy.getDefaultDirectives();
   app.use(
     helmet({
@@ -193,7 +218,8 @@ function createApp() {
         directives: {
           ...cspDefaults,
           'script-src': ["'self'", () => inlineScriptCspSources()],
-          'img-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com'],
+          'img-src': ["'self'", 'data:', 'blob:', 'https://res.cloudinary.com', 'https://i.ytimg.com'],
+          'frame-src': ["'self'", 'https://www.youtube-nocookie.com'],
           'connect-src': ["'self'", 'https://res.cloudinary.com', 'https://api.cloudinary.com'],
         },
       },
